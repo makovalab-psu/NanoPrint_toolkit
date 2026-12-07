@@ -471,6 +471,80 @@ def test_end_to_end():
     assert max(abs(x) for x in others) < 0.03, max(abs(x) for x in others)
 
 
+def test_bam_out():
+    """--bam-out: every read's MM/ML decodes back to exactly its --per-read rows
+    (position, call), on both strands; foreign tags dropped, BC kept."""
+    import array
+    import pysam
+    tmp = tempfile.mkdtemp(prefix="mod_bam_out_test_")
+    fasta = os.path.join(tmp, "genome.fa")
+    with open(fasta, "w") as fh:
+        for name, seq in GENOME.items():
+            fh.write(f">{name}\n{seq}\n")
+    pysam.faidx(fasta)
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"VN": "1.6", "SO": "coordinate"},
+         "SQ": [{"SN": n, "LN": len(s)} for n, s in GENOME.items()]})
+    bam = os.path.join(tmp, "input.bam")
+    with pysam.AlignmentFile(bam, "wb", header=header):
+        pass
+
+    def with_sam(reads, reverse):
+        for r in reads:
+            seq = GENOME[r.ref]
+            a = pysam.AlignedSegment(header)
+            a.query_name, a.reference_id = r.read_id, header.get_tid(r.ref)
+            a.reference_start, a.cigartuples = 0, [(0, len(seq))]
+            a.query_sequence, a.flag = seq, 16 if reverse else 0
+            a.query_qualities = array.array("B", [20] * len(seq))
+            a.set_tags([("MM", "C+m?,0;", "Z"), ("ML", array.array("B", [9])),
+                        ("uc", 1, "i"), ("BC", "kit_barcode01", "Z")])
+            r.sam = a
+        return reads
+
+    mods = {40: (0.60, 1.0)}
+    control = {s: with_sam(simulate("oligoA", 800, s == "rev", prefix=f"c{s}",
+                                    rng=np.random.default_rng(31 + (s == "rev"))),
+                           s == "rev") for s in ("for", "rev")}
+    treated = {s: with_sam(simulate("oligoA", 300, s == "rev", prefix=f"t{s}",
+                                    modified=mods,
+                                    rng=np.random.default_rng(41 + (s == "rev"))),
+                           s == "rev") for s in ("for", "rev")}
+    common = ["--backend", "uncalled4", "-i", bam, "-g", fasta]
+    model = os.path.join(tmp, "model.tsv")
+    run(kmer_signal_model, common + ["--half", "A", "-o", model],
+        lambda strand, b: control["for"] + control["rev"])
+
+    for strand in ("for", "rev"):
+        per_read = os.path.join(tmp, f"trt_{strand}_reads.tsv.gz")
+        out_bam = os.path.join(tmp, f"trt_{strand}.bam")
+        run(perbase_mod_calls,
+            common + ["-m", model, "-s", strand, "--per-read", per_read,
+                      "--bam-out", out_bam],
+            lambda s, b: treated[s])
+        expect = {}
+        for row in read_table(per_read)[1:]:
+            expect.setdefault(row[0], {})[int(row[2]) - 1] = row[7] == "1"
+        n_called = 0
+        with pysam.AlignmentFile(out_bam) as fh:
+            recs = list(fh)
+        assert len(recs) == 300, len(recs)
+        for rec in recs:
+            tags = dict(rec.get_tags())
+            assert "uc" not in tags and tags["BC"] == "kit_barcode01"
+            assert rec.get_tag("MN") == len(rec.query_sequence)
+            got = {}
+            for (base, mm_strand, code), calls in rec.modified_bases.items():
+                assert code == base and mm_strand == (1 if strand == "rev" else 0)
+                for qpos, q in calls:
+                    got[qpos] = q == 255          # full-length M: qpos == ref pos
+            assert got == expect[rec.query_name], rec.query_name
+            n_called += sum(got.values())
+        # The planted site (ref 0-based 40) is called in ~60% + background of reads.
+        hit = [expect[r][40] for r in expect if 40 in expect[r]]
+        assert 0.5 < np.mean(hit) < 0.75, np.mean(hit)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and isinstance(fn, types.FunctionType):

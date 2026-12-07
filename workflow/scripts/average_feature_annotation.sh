@@ -22,9 +22,10 @@ Optional arguments:
 
 Input format (tab-delimited, gzipped):
     Distance, Coverage, Perbase_error, Reactivity, Sample, Strand
+    [, Mod_frac, Mod_reactivity, Feature, Feature_start, Feature_strand]
 
 Output format (tab-delimited, gzipped):
-    Distance, Coverage, Perbase_error, Reactivity, Sample, Strand
+    Distance, Coverage, Perbase_error, Reactivity, Sample, Strand, Mod_frac, Mod_reactivity
     (averaged across all features for each Distance/Sample/Strand combination)
 
 Example:
@@ -94,10 +95,13 @@ NR == 1 { next }  # Skip header
         sum_react[key] += $4
         react_count[key]++
     }
+    # Mod-call columns (empty when the annotation was made without -m)
+    if (NF >= 7 && $7 != "") { sum_mfrac[key] += $7; mfrac_count[key]++ }
+    if (NF >= 8 && $8 != "") { sum_mreact[key] += $8; mreact_count[key]++ }
 }
 END {
     # Output header
-    print "Distance\tCoverage\tPerbase_error\tReactivity\tSample\tStrand"
+    print "Distance\tCoverage\tPerbase_error\tReactivity\tSample\tStrand\tMod_frac\tMod_reactivity"
 
     for (key in count) {
         # Split key back into components
@@ -115,7 +119,10 @@ END {
             avg_react = ""
         }
 
-        printf "%s\t%.2f\t%.6f\t%s\t%s\t%s\n", dist, avg_cov, avg_err, avg_react, samp, str
+        avg_mfrac = (mfrac_count[key] > 0) ? sprintf("%.6f", sum_mfrac[key] / mfrac_count[key]) : ""
+        avg_mreact = (mreact_count[key] > 0) ? sprintf("%.6f", sum_mreact[key] / mreact_count[key]) : ""
+
+        printf "%s\t%.2f\t%.6f\t%s\t%s\t%s\t%s\t%s\n", dist, avg_cov, avg_err, avg_react, samp, str, avg_mfrac, avg_mreact
     }
 }
 ' | {

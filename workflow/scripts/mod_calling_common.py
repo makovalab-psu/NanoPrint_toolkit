@@ -188,12 +188,13 @@ class ReadLevels:
     where the context holds a non-ACGT base; clean is all False unless requested.
     extra, when the source was opened with want_extra, maps a name to one more
     per-position array (level SD, dwell, ...) for the per-read signal table.
-    qs is the read's mean basecall quality (the 'qs' tag), NaN if it has none."""
+    qs is the read's mean basecall quality (the 'qs' tag), NaN if it has none.
+    sam is the pysam record (uncalled4 backend only), for writing the read back out."""
     __slots__ = ("ref", "start", "read_id", "pos", "level", "kmer", "clean", "extra",
-                 "qs")
+                 "qs", "sam")
 
     def __init__(self, ref, start, read_id, pos, level, kmer, clean, extra=None,
-                 qs=math.nan):
+                 qs=math.nan, sam=None):
         self.ref = ref
         self.start = start
         self.read_id = read_id
@@ -203,6 +204,7 @@ class ReadLevels:
         self.clean = clean
         self.extra = extra
         self.qs = qs
+        self.sam = sam
 
 
 def read_qs(sam):
@@ -347,7 +349,7 @@ class Uncalled4Levels(_Source):
             self.counts["reads used"] += 1
             yield ReadLevels(sam.reference_name, sam.reference_start, sam.query_name,
                              pos, level, kmer, self.clean_for(sam, pos), extra,
-                             read_qs(sam))
+                             read_qs(sam), sam)
 
     def _extra(self, dtw, attr, size):
         """One more per-position DTW array, or NaN if this uncalled4 does not expose

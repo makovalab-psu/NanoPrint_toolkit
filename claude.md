@@ -2388,3 +2388,36 @@ it: lag 1 copies one modified base into its neighbours' calls and inflates the
 per-read spread. Tested on a stub source (counts, the T/A switch on 'rev', qs NA) and
 on simulated reads (a 10%-hit sample comes back at 11.7% reactive = 10% + the 1% tail,
 T-biased; an unhit one at ~0 excess); not yet run on real data.
+
+### `perbase_mod_calls.py --bam-out`: calls as MM/ML tags (js4038, 2026-11-18)
+
+Writes each read of the strand back out with its calls, for IGV/modkit. Uncalled4 only
+(`ReadLevels` now carries the pysam record as `sam`). Encoding in `mod_bam_tags.py`:
+- A call is a signal call, not base-specific, so every scored base gets the SAM
+  ambiguity code of its own base: `A+A?`, `C+C?`, `G+G?`, `T+T?`. '?' mode: unlisted
+  bases were not scored (no model k-mer, no level, deletion), status unknown.
+- ML is the binary call: 255 called at the run's threshold, 0 scored and not called.
+- MM counts bases of the read as sequenced; reverse reads are reverse-complemented back.
+  pysam's `modified_bases` then reports strand 1 and SEQ coordinates for those - correct.
+- Existing MM/ML/MN (dorado) replaced; tags outside `KEEP_TAGS` (Uncalled4 DTW tags,
+  `mv`) dropped, so the BAM is far smaller than the input. Hard-clipped records get no MM.
+- One run per strand; `samtools merge` the two (input order = coordinate order).
+Tested: `test_bam_out` (MM/ML of every read decodes to exactly its `--per-read` rows,
+both strands) and a 300-read random CIGAR test (indels, soft clips, deleted positions)
+against pysam's decoder. **Not yet run on a real Uncalled4 BAM, and IGV/modkit handling of
+the ambiguity codes is unverified.**
+
+## Dev note (2026-11-19, js4038): ^f annotates mod-call reactivity too
+
+`annotate_features.sh` takes optional `-m <phase 3c mod_reactivity file>` (whole genome;
+other contigs ignored). Output gains `Mod_frac` (treated fraction on Treatment rows,
+control fraction on Control rows), `Mod_reactivity` (Treatment rows), and `Feature`,
+`Feature_start`, `Feature_strand` so per-site rows in data/annotations_merged are
+identifiable. Same windows as the basecall-error columns. `phase5_annotate_features.smk`
+passes `data/mod_reactivity/{MOD_BACKENDS[0]}/{genome}/{MOD_THRESHOLDS[0]}/matched/...`
+when the sample is in mod_relationships(); otherwise the columns are empty.
+`average_feature_annotation.sh` averages the two mod columns; `Plot_annotation.R` adds
+two panels (Mod-call Fraction, Mod-call Reactivity) when present. Tested on synthetic
+files (annotate + average); the R change is untested (R broken on the laptop).
+Known, unchanged: for + features distance 0 is the 1-based position equal to the BED
+start, i.e. the base before a 1-nt feature; - features are anchored on the site itself.
