@@ -5,7 +5,8 @@
 #
 # Reads one forward-strand and one reverse-strand averaged annotation file,
 # then produces a 3-panel PDF (Coverage | Per-base Error | Reactivity) arranged
-# in a single row.  Lines are coloured by Sample (Treatment/Control) and use
+# in a single row, plus Mod-call Fraction | Mod-call Reactivity panels when the
+# files carry mod-call columns (phase 3c, ^mod-calls).  Lines are coloured by Sample (Treatment/Control) and use
 # solid (forward) or dotted (reverse) line type for the genome strand.
 #
 # Usage:
@@ -44,7 +45,15 @@ read_strand_file <- function(path, genome_strand) {
 dat_for <- read_strand_file(for_file, "forward")
 dat_rev <- read_strand_file(rev_file, "reverse")
 
-dat <- do.call(rbind, Filter(Negate(is.null), list(dat_for, dat_rev)))
+# The two files can differ in columns (mod-call columns present in one only, e.g. a
+# file from before ^f gained them): pad each to the union before binding.
+parts <- Filter(Negate(is.null), list(dat_for, dat_rev))
+all_cols <- unique(unlist(lapply(parts, names)))
+parts <- lapply(parts, function(d) {
+  for (col in setdiff(all_cols, names(d))) d[[col]] <- NA
+  d[all_cols]
+})
+dat <- do.call(rbind, parts)
 if (is.null(dat) || nrow(dat) == 0) stop("No data loaded from input files.")
 
 # ── Coerce to numeric ─────────────────────────────────────────────────────────
@@ -52,6 +61,10 @@ dat$Distance      <- suppressWarnings(as.numeric(dat$Distance))
 dat$Coverage      <- suppressWarnings(as.numeric(dat$Coverage))
 dat$Perbase_error <- suppressWarnings(as.numeric(dat$Perbase_error))
 dat$Reactivity    <- suppressWarnings(as.numeric(dat$Reactivity))
+for (col in c("Mod_frac", "Mod_reactivity")) {
+  if (!col %in% names(dat)) dat[[col]] <- NA_real_
+  dat[[col]] <- suppressWarnings(as.numeric(dat[[col]]))
+}
 
 # Order genome strand so forward appears first in the legend
 dat$Genome_strand <- factor(dat$Genome_strand, levels = c("forward", "reverse"))
@@ -74,6 +87,18 @@ dat_react <- dat %>%
   filter(!is.na(Distance), !is.na(Reactivity)) %>%
   group_by(Distance, Sample, Genome_strand) %>%
   summarise(Reactivity = mean(Reactivity, na.rm = TRUE), .groups = "drop")
+
+dat_mfrac <- dat %>%
+  filter(!is.na(Distance), !is.na(Mod_frac)) %>%
+  group_by(Distance, Sample, Genome_strand) %>%
+  summarise(Mod_frac = mean(Mod_frac, na.rm = TRUE), .groups = "drop")
+
+dat_mreact <- dat %>%
+  filter(!is.na(Distance), !is.na(Mod_reactivity)) %>%
+  group_by(Distance, Sample, Genome_strand) %>%
+  summarise(Mod_reactivity = mean(Mod_reactivity, na.rm = TRUE), .groups = "drop")
+
+has_mod <- nrow(dat_mreact) > 0
 
 # ── Shared aesthetics ─────────────────────────────────────────────────────────
 sample_colors  <- c("Treatment" = "black", "Control"   = "grey50")
@@ -126,16 +151,44 @@ p3 <- ggplot(dat_react,
   labs(title = "Reactivity", x = "Distance (bp)", y = "Reactivity") +
   base_theme
 
+# ── Panels 4-5: Mod-call fraction and reactivity (phase 3c) ──────────────────
+if (has_mod) {
+  p4 <- ggplot(dat_mfrac,
+               aes(x = Distance, y = Mod_frac,
+                   color = Sample, linetype = Genome_strand,
+                   group = interaction(Sample, Genome_strand))) +
+    geom_line(linewidth = 0.4) +
+    scale_color_manual(values = sample_colors, name = "Sample") +
+    scale_linetype_manual(values = strand_types, name = "Strand") +
+    labs(title = "Mod-call Fraction", x = "Distance (bp)", y = "Modified fraction") +
+    base_theme
+
+  p5 <- ggplot(dat_mreact,
+               aes(x = Distance, y = Mod_reactivity,
+                   color = Sample, linetype = Genome_strand,
+                   group = interaction(Sample, Genome_strand))) +
+    geom_line(linewidth = 0.4) +
+    scale_color_manual(values = sample_colors, name = "Sample") +
+    scale_linetype_manual(values = strand_types, name = "Strand") +
+    labs(title = "Mod-call Reactivity", x = "Distance (bp)", y = "Mod-call reactivity") +
+    base_theme
+}
+
 # Move legend to left side of the Coverage panel only (single vertical column)
 p1 <- p1 + theme(
   legend.position  = "left",
   legend.direction = "vertical"
 )
 
-# ── Render PDF: 7 × 3 inches, three panels in one row ────────────────────────
+# ── Render PDF: 7 × 3 inches, three panels in one row (11 × 3, five, with mod calls)
 dir.create(dirname(out_pdf), recursive = TRUE, showWarnings = FALSE)
-pdf(out_pdf, width = 7, height = 3)
-grid.arrange(p1, p2, p3, ncol = 3, nrow = 1, widths = c(1.4, 1, 1))
+if (has_mod) {
+  pdf(out_pdf, width = 11, height = 3)
+  grid.arrange(p1, p2, p3, p4, p5, ncol = 5, nrow = 1, widths = c(1.4, 1, 1, 1, 1))
+} else {
+  pdf(out_pdf, width = 7, height = 3)
+  grid.arrange(p1, p2, p3, ncol = 3, nrow = 1, widths = c(1.4, 1, 1))
+}
 dev.off()
 
 cat("PDF written to:", out_pdf, "\n")

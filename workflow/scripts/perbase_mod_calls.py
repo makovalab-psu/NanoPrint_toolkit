@@ -48,12 +48,31 @@ called modified at this run's threshold). Large - one row per aligned base per r
 so it is meant for model oligos, plasmids and single loci. With --per-read, -o may be
 omitted.
 
+--read-summary writes one row per read instead - small enough for a genome:
+    read_id  chr  strand  start  end  qs  n_scored  n_called  n_T  n_T_called  mean_absz
+(start/end: 1-based span of the scored positions; qs: the read's 'qs' tag, NA if
+none; n_T: scored positions whose base on this strand is T - an A in the forward
+reference on 'rev'). For asking whether modifications are concentrated in some
+molecules rather than spread evenly (js4037: permanganate reaching some cells and
+not others). Reads with no scored position are left out. With --read-summary, -o
+may be omitted.
+
 Usage:
     perbase_mod_calls.py --backend uncalled4 -i <uncalled4.bam> -g <genome.fa> \
         -m <model.tsv> -s <for|rev> -o <output.txt.gz> [--half B] [--pval 0.02]
     perbase_mod_calls.py ... --half B --hist-out <control_for.hist.tsv>
     perbase_mod_calls.py ... --fpr 0.02 --null-hist <control_for.hist.tsv> \
         <control_rev.hist.tsv> -o <output.txt.gz>
+    perbase_mod_calls.py ... --fpr 0.02 --null-hist ... --read-summary <reads.tsv.gz>
+    perbase_mod_calls.py ... --fpr 0.02 --null-hist ... --bam-out <calls_for.bam>
+
+--bam-out (uncalled4 only) writes every read of this strand back out with its calls as
+SAM MM/ML tags, for IGV or modkit: each scored base gets the ambiguity code for its own
+base (A+A, C+C, G+G, T+T, '?' mode), ML 255 where called modified at this run's
+threshold and 0 where scored and not called. Existing MM/ML (dorado's) are replaced and
+the Uncalled4 signal tags dropped; see mod_bam_tags.py. Records keep the input's order,
+so the output is coordinate-sorted; run once per strand and samtools merge the two.
+With --bam-out, -o may be omitted.
 """
 
 import os
@@ -101,6 +120,12 @@ def parse_args():
                         "by Fisher's method before calling (default: 0 = off; Tombo's "
                         "default is 1)")
     p.add_argument("--per-read", help="Write the per-read table here (.tsv.gz)")
+    p.add_argument("--read-summary",
+                   help="Write one row per read (counts of scored and called "
+                        "positions) here (.tsv.gz)")
+    p.add_argument("--bam-out",
+                   help="uncalled4: write this strand's reads with the calls as MM/ML "
+                        "tags here (.bam); see mod_bam_tags.py")
     p.add_argument("-c", "--min-cov", type=int, default=1,
                    help="Minimum coverage to emit a position (default: 1)")
     args = p.parse_args()
@@ -110,8 +135,12 @@ def parse_args():
         p.error("--fpr needs --null-hist (histograms of the held-out control)")
     if args.null_hist and args.fpr is None:
         p.error("--null-hist is only used with --fpr")
-    if not args.output and not args.hist_out and not args.per_read:
-        p.error("nothing to write: give -o, --hist-out and/or --per-read")
+    if not (args.output or args.hist_out or args.per_read or args.read_summary
+            or args.bam_out):
+        p.error("nothing to write: give -o, --hist-out, --per-read, --read-summary "
+                "and/or --bam-out")
+    if args.bam_out and args.backend != "uncalled4":
+        p.error("--bam-out needs --backend uncalled4 (the read's own BAM record)")
     if args.fpr is None and args.pval is None:
         args.pval = 0.02
     return args
@@ -152,7 +181,8 @@ def main():
     for path in (args.bam, args.model):
         if not os.path.exists(path):
             sys.exit(f"Error: input not found: {path}")
-    for path in (args.output, args.hist_out, args.per_read):
+    for path in (args.output, args.hist_out, args.per_read, args.read_summary,
+                 args.bam_out):
         if path:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
@@ -199,6 +229,22 @@ def main():
     per_read = open_out(args.per_read) if args.per_read else None
     if per_read:
         per_read.write("read_id\tchr\tpos\tstrand\tlevel\tz\tp\tcalled\n")
+    read_summary = open_out(args.read_summary) if args.read_summary else None
+    if read_summary:
+        read_summary.write("read_id\tchr\tstrand\tstart\tend\tqs\tn_scored\tn_called"
+                           "\tn_T\tn_T_called\tmean_absz\n")
+    # Reference positions are forward-strand bases; a T read on 'rev' sits on an A.
+    t_code = 0 if args.strand == "rev" else 3
+
+    bam_out = None
+    bam_counts = {"written": 0, "annotated": 0, "no calls": 0, "hard-clipped": 0,
+                  "bases": 0}
+    if args.bam_out:
+        import pysam
+        from mod_bam_tags import retag, output_header
+        with pysam.AlignmentFile(args.bam, check_sq=False) as template:
+            header = output_header(template.header, " ".join(sys.argv))
+        bam_out = pysam.AlignmentFile(args.bam_out, "wb", header=header)
 
     for read in source:
         n_obs += read.pos.size
@@ -230,9 +276,36 @@ def main():
                 per_read.write(f"{read.read_id}\t{read.ref}\t{int(pos[j]) + 1}"
                                f"\t{strand_char}\t{level[j]:.4f}\t{z[j]:.4f}"
                                f"\t{p[j]:.4g}\t{int(called[j])}\n")
+        if bam_out is not None:
+            if read.sam is None:
+                sys.exit("Error: --bam-out needs the read's BAM record, which this "
+                         "source does not provide.")
+            n_bases = retag(read.sam, pos, called)
+            bam_out.write(read.sam)
+            bam_counts["written"] += 1
+            if n_bases > 0:
+                bam_counts["annotated"] += 1
+                bam_counts["bases"] += n_bases
+            elif n_bases < 0:
+                bam_counts["hard-clipped"] += 1
+            else:
+                bam_counts["no calls"] += 1
+        if read_summary and pos.size:
+            _, codes = source.refs.get(read.ref)
+            is_t = codes[np.clip(pos, 0, codes.size - 1)] == t_code
+            qs = "NA" if math.isnan(read.qs) else f"{read.qs:.2f}"
+            read_summary.write(
+                f"{read.read_id}\t{read.ref}\t{strand_char}\t{int(pos.min()) + 1}"
+                f"\t{int(pos.max()) + 1}\t{qs}\t{pos.size}\t{int(called.sum())}"
+                f"\t{int(is_t.sum())}\t{int(called[is_t].sum())}"
+                f"\t{float(np.abs(z).mean()):.4f}\n")
     acc.close()
     if per_read:
         per_read.close()
+    if read_summary:
+        read_summary.close()
+    if bam_out is not None:
+        bam_out.close()
     if out:
         out.close()
     if args.hist_out:
@@ -247,6 +320,11 @@ def main():
         print(f"Called modified:           {n_called} ({n_called / n_scored:.4%})")
     if out:
         print(f"Positions written:         {written}")
+    if bam_out is not None:
+        print(f"BAM reads written:         {bam_counts['written']} "
+              f"({bam_counts['annotated']} with MM/ML, {bam_counts['no calls']} with "
+              f"no scored base, {bam_counts['hard-clipped']} hard-clipped - no MM)")
+        print(f"BAM bases annotated:       {bam_counts['bases']}")
     if m_kmer.size == 0:
         # The model was built from a sample with no reads on this reference; see
         # kmer_signal_model.py. Nothing can be scored, and that is the right answer.

@@ -28,6 +28,8 @@ Required arguments:
     -o    Output file (gzipped)
 
 Optional arguments:
+    -m    Mod-call reactivity file (phase 3c, mod_reactivity.py output; whole genome,
+          rows of other chromosomes are ignored). Fills Mod_frac / Mod_reactivity.
     -n, --n-windows NUM     Number of windows on each side (default: 1000)
     -w, --window-size NUM   Window size in nucleotides (default: 10)
     -T DIRECTORY            Temporary directory (default: output directory)
@@ -37,6 +39,8 @@ Input formats:
     BED file: Standard BED6 format (chr, start, end, name, score, strand)
     Per-base error: chr, position, nucleotide, coverage, error (tab-delimited)
     Reactivity: chr, position, nucleotide, reactivity (tab-delimited)
+    Mod reactivity: chr, position, nucleotide, reactivity, cov_treated, cov_control,
+                    frac_treated, frac_control
 
 Output format (tab-delimited, gzipped):
     Distance        - Distance from feature reference point
@@ -44,7 +48,13 @@ Output format (tab-delimited, gzipped):
     Perbase_error   - Average per-base error in window
     Reactivity      - Average reactivity in window (Treatment only)
     Sample          - Treatment or Control
-    Strand          - for or rev
+    Strand          - for or rev (data strand)
+    Mod_frac        - Average mod-call modified fraction in window (treated fraction on
+                      Treatment rows, control fraction on Control rows; empty without -m)
+    Mod_reactivity  - Average mod-call reactivity in window (Treatment only; empty without -m)
+    Feature         - BED name of the feature
+    Feature_start   - BED start of the feature (0-based)
+    Feature_strand  - BED strand of the feature
 
 Example:
     $(basename "$0") -b features_chr1.bed -t treat_for_chr1.txt -c ctrl_for_chr1.txt -r react_for_chr1.txt -g genome.fa.fai -o output_chr1.txt.gz
@@ -59,6 +69,7 @@ CONTROL=""
 REACTIVITY=""
 GENOME_FAI=""
 OUTPUT=""
+MOD_REACTIVITY=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -68,6 +79,7 @@ while [[ $# -gt 0 ]]; do
         -r) REACTIVITY="$2"; shift 2 ;;
         -g) GENOME_FAI="$2"; shift 2 ;;
         -o) OUTPUT="$2"; shift 2 ;;
+        -m) MOD_REACTIVITY="$2"; shift 2 ;;
         -n|--n-windows) N_WINDOWS="$2"; shift 2 ;;
         -w|--window-size) WINDOW_SIZE="$2"; shift 2 ;;
         -T) TMP_DIR="$2"; shift 2 ;;
@@ -83,7 +95,7 @@ if [[ -z "$BED_FILE" || -z "$TREATMENT" || -z "$CONTROL" || -z "$REACTIVITY" || 
 fi
 
 # Check input files exist
-for f in "$BED_FILE" "$TREATMENT" "$CONTROL" "$REACTIVITY" "$GENOME_FAI"; do
+for f in "$BED_FILE" "$TREATMENT" "$CONTROL" "$REACTIVITY" "$GENOME_FAI" ${MOD_REACTIVITY:+"$MOD_REACTIVITY"}; do
     if [[ ! -f "$f" ]]; then
         echo "Error: File not found: $f" >&2
         exit 1
@@ -116,6 +128,7 @@ echo "BED file: $BED_FILE"
 echo "Treatment: $TREATMENT"
 echo "Control: $CONTROL"
 echo "Reactivity: $REACTIVITY"
+echo "Mod reactivity: ${MOD_REACTIVITY:-none}"
 echo "Genome FAI: $GENOME_FAI"
 echo "Output: $OUTPUT"
 echo "Windows: $N_WINDOWS on each side, ${WINDOW_SIZE}bp each"
@@ -124,7 +137,7 @@ echo ""
 
 # Process features using Python with chunk-based memory management
 echo "Processing features with chunk-based memory management..."
-python3 - "$BED_FILE" "$TREATMENT" "$CONTROL" "$REACTIVITY" "$GENOME_FAI" "$OUTPUT" "$N_WINDOWS" "$WINDOW_SIZE" "$TMP_DIR" "$CHUNK_SIZE" << 'PYTHON_SCRIPT'
+python3 - "$BED_FILE" "$TREATMENT" "$CONTROL" "$REACTIVITY" "$GENOME_FAI" "$OUTPUT" "$N_WINDOWS" "$WINDOW_SIZE" "$TMP_DIR" "$CHUNK_SIZE" "$MOD_REACTIVITY" << 'PYTHON_SCRIPT'
 import sys
 import os
 import gzip
@@ -139,6 +152,7 @@ n_windows = int(sys.argv[7])
 window_size = int(sys.argv[8])
 tmp_dir = sys.argv[9]
 chunk_size = int(sys.argv[10])
+mod_file = sys.argv[11] if len(sys.argv) > 11 else ""
 
 window_span = n_windows * window_size
 
@@ -200,6 +214,44 @@ def split_reactivity_into_bins(filepath, out_prefix, chunk_size):
     for h in handles.values():
         h.close()
     return set(handles.keys())
+
+def split_mod_into_bins(filepath, out_prefix, chunk_size, chrom):
+    """Split a whole-genome mod reactivity file into bin files, this chromosome only."""
+    os.makedirs(out_prefix, exist_ok=True)
+    handles = {}
+    with open_file(filepath) as f:
+        for line in f:
+            fields = line.rstrip('\n').split('\t')
+            if len(fields) < 8 or fields[0] != chrom:
+                continue
+            try:
+                pos = int(fields[1])
+            except ValueError:
+                continue
+            bin_idx = pos // chunk_size
+            if bin_idx not in handles:
+                handles[bin_idx] = open(f"{out_prefix}/bin_{bin_idx}.txt", 'w')
+            handles[bin_idx].write(line)
+    for h in handles.values():
+        h.close()
+    return set(handles.keys())
+
+def load_mod_bin(filepath):
+    """Load mod reactivity bin: position -> reactivity, treated and control fraction."""
+    data = {}
+    if not os.path.exists(filepath):
+        return data
+    with open(filepath, 'r') as f:
+        for line in f:
+            fields = line.rstrip('\n').split('\t')
+            try:
+                vals = (float(fields[3]), float(fields[6]), float(fields[7]))
+            except (ValueError, IndexError):
+                continue
+            if any(v != v for v in vals):   # NaN
+                continue
+            data[int(fields[1])] = {'react': vals[0], 'frac_t': vals[1], 'frac_c': vals[2]}
+    return data
 
 def split_bed_into_bins(filepath, out_prefix, chunk_size):
     """Split BED file into bins by reference point."""
@@ -267,6 +319,7 @@ def load_bed_bin(filepath):
             features.append({
                 'start': int(fields[1]),
                 'end': int(fields[2]),
+                'name': fields[3] if len(fields) > 3 else '.',
                 'strand': fields[5] if len(fields) > 5 else '+'
             })
     return features
@@ -355,6 +408,11 @@ print("  Splitting reactivity file...", file=sys.stderr)
 react_bins = split_reactivity_into_bins(reactivity_file, f"{tmp_dir}/reactivity", chunk_size)
 print(f"    Created {len(react_bins)} bins", file=sys.stderr)
 
+if mod_file:
+    print("  Splitting mod reactivity file...", file=sys.stderr)
+    mod_bins = split_mod_into_bins(mod_file, f"{tmp_dir}/mod", chunk_size, chrom)
+    print(f"    Created {len(mod_bins)} bins", file=sys.stderr)
+
 print("  Splitting BED file...", file=sys.stderr)
 feature_bins = split_bed_into_bins(bed_file, f"{tmp_dir}/features", chunk_size)
 print(f"    Created {len(feature_bins)} bins", file=sys.stderr)
@@ -365,11 +423,16 @@ print("Pass 2: Processing features with sliding cache...", file=sys.stderr)
 treat_cache = ChunkCache(f"{tmp_dir}/treatment", load_perbase_bin)
 ctrl_cache = ChunkCache(f"{tmp_dir}/control", load_perbase_bin)
 react_cache = ChunkCache(f"{tmp_dir}/reactivity", load_reactivity_bin)
+mod_cache = ChunkCache(f"{tmp_dir}/mod", load_mod_bin) if mod_file else None
+
+def fmt(v):
+    return f"{v:.6f}" if v is not None else ""
 
 feature_count = 0
 with gzip.open(output_file, 'wt') as out:
     # Write header
-    out.write("Distance\tCoverage\tPerbase_error\tReactivity\tSample\tStrand\n")
+    out.write("Distance\tCoverage\tPerbase_error\tReactivity\tSample\tStrand\t"
+              "Mod_frac\tMod_reactivity\tFeature\tFeature_start\tFeature_strand\n")
 
     # Process each bin's features in order
     for bin_idx in sorted(feature_bins):
@@ -394,6 +457,8 @@ with gzip.open(output_file, 'wt') as out:
             treat_data = treat_cache.get_data(needed_bins)
             ctrl_data = ctrl_cache.get_data(needed_bins)
             react_data = react_cache.get_data(needed_bins)
+            mod_data = mod_cache.get_data(needed_bins) if mod_cache else {}
+            site = f"{feature['name']}\t{feature['start']}\t{feature_strand}"
 
             feature_count += 1
 
@@ -414,16 +479,23 @@ with gzip.open(output_file, 'wt') as out:
                 treat_err = calculate_window_average(treat_data, window_start, window_end, 'error')
                 react_val = calculate_window_average(react_data, window_start, window_end)
 
+                # Mod calls (phase 3c)
+                mod_react = calculate_window_average(mod_data, window_start, window_end, 'react')
+                mod_ft = calculate_window_average(mod_data, window_start, window_end, 'frac_t')
+                mod_fc = calculate_window_average(mod_data, window_start, window_end, 'frac_c')
+
                 if treat_cov is not None and treat_err is not None:
                     react_str = f"{react_val:.6f}" if react_val is not None else ""
-                    out.write(f"{distance}\t{treat_cov:.2f}\t{treat_err:.6f}\t{react_str}\tTreatment\t{strand}\n")
+                    out.write(f"{distance}\t{treat_cov:.2f}\t{treat_err:.6f}\t{react_str}\tTreatment\t{strand}\t"
+                              f"{fmt(mod_ft)}\t{fmt(mod_react)}\t{site}\n")
 
                 # Control
                 ctrl_cov = calculate_window_coverage(ctrl_data, window_start, window_end)
                 ctrl_err = calculate_window_average(ctrl_data, window_start, window_end, 'error')
 
                 if ctrl_cov is not None and ctrl_err is not None:
-                    out.write(f"{distance}\t{ctrl_cov:.2f}\t{ctrl_err:.6f}\t\tControl\t{strand}\n")
+                    out.write(f"{distance}\t{ctrl_cov:.2f}\t{ctrl_err:.6f}\t\tControl\t{strand}\t"
+                              f"{fmt(mod_fc)}\t\t{site}\n")
 
         if bin_idx % 100 == 0:
             print(f"  Processed bin {bin_idx}/{num_bins-1}...", file=sys.stderr)

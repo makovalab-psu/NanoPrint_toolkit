@@ -50,12 +50,27 @@ def get_annotate_inputs(wildcards):
         "feature_done": f"resources/features/{wildcards.feature}_by_chr/.done",
         "treatment": f"data/perbase_error_by_chr/{wildcards.genome}/{treatment}_{wildcards.strand}/{treatment}_{wildcards.strand}_{wildcards.chr}.txt.gz",
         "control": f"data/perbase_error_by_chr/{wildcards.genome}/{control}_{wildcards.strand}/{control}_{wildcards.strand}_{wildcards.chr}.txt.gz",
-        "reactivity": f"data/reactivity/{wildcards.genome}/{wildcards.sample}_{wildcards.strand}_{wildcards.chr}.txt.gz"
+        "reactivity": f"data/reactivity/{wildcards.genome}/{wildcards.sample}_{wildcards.strand}_{wildcards.chr}.txt.gz",
+        **get_annotate_mod_input(wildcards)
     }
 
 
+def get_annotate_mod_input(wildcards):
+    """Phase 3c mod-call reactivity (first ^mod-calls backend, first threshold, matched
+    control model) when mod calling covers this sample; nothing otherwise."""
+    if not MOD_BACKENDS or wildcards.sample not in mod_relationships(MOD_BACKENDS[0]):
+        return {}
+    return {"mod_reactivity": f"data/mod_reactivity/{MOD_BACKENDS[0]}/{wildcards.genome}/"
+                              f"{MOD_THRESHOLDS[0]}/matched/{wildcards.sample}_{wildcards.strand}.txt.gz"}
+
+
+def annotate_mod_arg(wildcards, input):
+    return f"-m {input.mod_reactivity}" if "mod_reactivity" in input.keys() else ""
+
+
 rule annotate_features:
-    """Calculate signal around genomic features (per chromosome)."""
+    """Calculate signal around genomic features (per chromosome): basecall-error
+    reactivity (phase 3) and, with ^mod-calls, mod-call reactivity (phase 3c)."""
     input:
         unpack(get_annotate_inputs),
         fai="resources/genomes/{genome}.fa.fai"
@@ -63,6 +78,7 @@ rule annotate_features:
         annotation=wrap_output("annotations", "data/annotations/{genome}/{feature}/{sample}_{strand}_{chr}.txt.gz")
     params:
         bed="resources/features/{feature}_by_chr/{feature}_{chr}.bed.gz",
+        mod=annotate_mod_arg,
         n_windows=lambda wildcards: FEATURE_PARAMS.get(wildcards.feature, (1000, 10))[0],
         window_size=lambda wildcards: FEATURE_PARAMS.get(wildcards.feature, (1000, 10))[1]
     log:
@@ -82,6 +98,7 @@ rule annotate_features:
             -o {output.annotation} \
             -n {params.n_windows} \
             -w {params.window_size} \
+            {params.mod} \
             2>&1 | tee {log}
         """
 
