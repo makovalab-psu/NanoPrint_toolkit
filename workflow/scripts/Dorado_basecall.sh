@@ -6,8 +6,8 @@
 # The model string is passed to dorado verbatim, so it may carry dorado's inline
 # modification syntax (e.g. sup,5mCG_5hmCG) or a full combined model name. Callers
 # default to a model with CpG
-# 5mC/5hmC calling enabled — see DEFAULT_DORADO_MODEL in bin/nanoprint and
-# DORADO_MODEL in CONFIG.sh. A model with no modification suffix produces a BAM
+# 5mC/5hmC calling enabled — see DEFAULT_DORADO_MODEL in
+# bin/nanoprint. A model with no modification suffix produces a BAM
 # with no MM/ML tags, which cannot be recovered without basecalling again.
 #
 # -k <kit> classifies barcodes during basecalling (dorado --kit-name) and adds --no-trim.

@@ -7,9 +7,9 @@ python3 workflow/tests/test_mod_calling.py      # numpy + pysam only; ~1 min
 `test_mod_calling.py` needs no data and neither uncalled4 nor remora. It feeds simulated
 reads through a stand-in for the two backends and checks everything they share: k-mer
 encoding, the alignment-error mask, the k-mer model and its MAD filter, the z/p test,
-Fisher's method, the per-position accumulator, `kmer_signal_model.py` and
+Fisher's method, the per-position accumulator, `kmer_observations.py`, `kmer_signal_model.py` and
 `perbase_mod_calls.py` end to end (held-out control ≈ 2% modified; planted sites
-recovered), and `mod_reactivity.py`. It does **not** exercise the backends themselves —
+recovered), and `perbase_current.py` and `reactivity.py`. It does **not** exercise the backends themselves —
 decoding a real Uncalled4 BAM or pod5 through Remora.
 
 # Regression tests for `perbase_signal_deviation`
@@ -148,3 +148,17 @@ needed the requantisation escalation**, so the bound is calibrated rather than m
 loose. Worst cases are `case2_multi_interval [for]` at 2.5e-5 and
 `case1_both_strands [rev]` at 2.3e-5; treat anything materially above 2.5e-5 on this
 data as worth investigating even though it would still pass.
+
+# `test_bam_stats.py`
+
+Checks every read, alignment and depth column of the mapping stats table against samtools and
+numpy on simulated reads. Needs samtools and pysam, no data.
+
+# `test_features.py`
+
+Checks where distance 0 falls and every window value of `annotate_features.py` against a plain
+position-by-position calculation. Needs numpy, no data.
+
+# `test_report.py`
+
+Checks the values, bases and site counts behind the HTML report. Needs numpy, no data.

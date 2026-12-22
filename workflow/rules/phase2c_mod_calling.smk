@@ -1,151 +1,108 @@
-# Phase 2c: Direct Modification Calling by Sample Comparison
-# Enabled by '^mod-calls <backend>' in CONFIG (uncalled4 and/or remora).
+# Phase 2c: Modification rate, by sample comparison
 #
-# A parallel readout to per-base error (phase 2) and DTW signal deviation
-# (phase 2b): instead of averaging a signal over reads, each read is tested base by
-# base against a canonical k-mer model built from the relationship's CONTROL, and
-# the track is the fraction of reads called modified. Method: Rembo (P2-seq
-# preprint), test from Tombo's model_sample_compare - see mod_calling_common.py.
+# Each read is tested base by base against a k-mer signal model built from the
+# CONTROL, and the value is the fraction of reads called modified. Method: Rembo
+# (P2-seq preprint), test from Tombo's model_sample_compare - see mod_calling_common.py.
 #
-# Two backends supply the per-read signal level; everything after that is shared:
-#   uncalled4   dtw.current from the Uncalled4 BAM. Needs has_signal().
-#   remora      Remora API on pod5 + the same BAM (it keeps the dorado move table,
-#               so both backends score identical reads). Needs raw signal: the
-#               sample's ^r pod5 path, or a '^pod5 <raw_sample> <path>' line for a
-#               ^u sample. '^remora-levels <table>' turns on signal mapping refinement.
+# Backends supply the per-read signal level; everything after that is shared:
+#   uncalled4   dtw.current from the Uncalled4 BAM (default)
+#   remora      Remora API on the same reads; also needs ^pod5 and ^remora-levels
 #
-# The control is scored against a model built from itself, so reads are split in
-# two by read name: the model uses half A, the control is scored on half B. The
-# treatment is scored on all reads.
+# The control is scored against a model built from itself, so its reads are split in
+# two by read name: the model uses half A and the control is scored on half B. The
+# treated sample is scored on all reads.
 #
-# Which control builds the model ({model} / {model_set}):
-#   matched   the relationship's own control. Always built.
-#   pooled    '^mod-pool <name> <raw_sample> ...' in CONFIG: one model from several
-#             controls (replicates, other experiments). Built for every relationship
-#             whose control is a member. Matched vs pooled reactivity is the
-#             sample-to-sample reproducibility of the canonical signal.
+# ^mod-threshold decides what counts as modified:
+#   fpr<F>   the cutoff a fraction F of the held-out control reads exceed (fpr0.02)
+#   p<P>     Gaussian p-value below P. p0.02 realised 3.5-4.6% on js4031, not 2%.
 #
-# How a base is called ({thr}), both selectable at once for comparison:
-#   fpr<F     --config mod_fpr=F (default 0.02): the cutoff a fraction F of the
-#             model's held-out control reads exceed (rule perbase_mod_null measures it).
-#   p<P       --config mod_pval=P (off by default): Gaussian p-value below P.
-# Either key takes a comma-separated list; mod_fpr= (empty) turns the default off.
-#
-# Defaults are the settings chosen from the js4031 parameter sweep
-# (sets uncalled4_q0_fisher1_fpr02 and remora_q0_fisher1_fpr02): a 2% false-positive
-# rate, Fisher's method over +/-1 position along the read, k-mer mean and SD,
-# 15-MAD outlier filter - on reads filtered at ^filter-mapq (default 0).
-# p < 0.02, the published threshold, realised a 3.5-4.6% false-positive rate there.
+# Defaults are the js4031 sweep's choice (set uncalled4_q0_fisher1_fpr02) except the Fisher
+# window, 0 since js4041: a window of 1 spreads each call to its neighbours and blurs the
+# report's base specificity.
+# mod_sweep.smk includes this file and shares the helpers below.
 
-import re
-import sys
-
-# A Snakefile generated before phase 2c existed defines none of these.
-if "MOD_BACKENDS" not in globals():
-    MOD_BACKENDS = []
-if "POD5_PATHS" not in globals():
-    POD5_PATHS = {}
-if "REMORA_LEVELS" not in globals():
-    REMORA_LEVELS = ""
-if "MOD_POOLS" not in globals():
-    MOD_POOLS = {}
-
-
-def _threshold_list(key, default):
-    value = config.get(key, default)
-    return [] if value in (None, "") else [v.strip() for v in str(value).split(",")]
-
-
-# Threshold tags used in output paths: p0.02, fpr0.02, ...
-MOD_THRESHOLDS = ([f"fpr{v}" for v in _threshold_list("mod_fpr", 0.02)]
-                  + [f"p{v}" for v in _threshold_list("mod_pval", None)])
-if not MOD_THRESHOLDS:
-    raise ValueError("No calling threshold: mod_fpr and mod_pval are both empty.")
-
-# Fisher's-method window along the read (0 = every position judged alone).
-MOD_FISHER_LAG = config.get("mod_fisher_lag", 1)
+import shlex
 
 
 def model_members(model):
-    """Raw samples whose half-A reads build this model: a pool's members, or
-    the one sample a matched model is named after."""
+    """Samples whose half-A reads build this model: a ^mod-pool's members, or the
+    one control the model is named after."""
     return MOD_POOLS.get(model, [model])
 
 
-def mod_pod5(raw_sample):
-    """Raw signal for the remora backend: ^pod5 line first, else the ^r pod5 path."""
-    return POD5_PATHS.get(raw_sample) or get_pod5_dir(raw_sample)
-
-
 def has_mod_input(backend, raw_sample):
-    """Return True if this backend can score this sample."""
-    if not has_signal(raw_sample):
-        return False
-    return backend == "uncalled4" or mod_pod5(raw_sample) is not None
-
-
-def mod_relationships(backend):
-    """Relationship samples whose treatment and control both suit this backend."""
-    return [s for s in SAMPLES
-            if has_mod_input(backend, get_treatment(s))
-            and has_mod_input(backend, get_control(s))]
+    """True if this backend can score this sample."""
+    return backend == "uncalled4" or raw_sample in POD5_PATHS
 
 
 def mod_model_sets(backend, sample):
-    """'matched', plus every pool the relationship's control belongs to (and whose
-    members this backend can all read)."""
+    """'matched' (the pair's own control), plus every pool that control belongs to."""
     return ["matched"] + [
         name for name, members in MOD_POOLS.items()
         if get_control(sample) in members
         and all(has_mod_input(backend, m) for m in members)]
 
 
-# A backend that was asked for and cannot run for a relationship must not just
-# vanish from the DAG - that is how the signal branch was lost in js4022.
-for _backend in MOD_BACKENDS:
-    for _sample in SAMPLES:
-        if _sample not in mod_relationships(_backend):
-            print(f"WARNING: ^mod-calls {_backend} requested, but relationship "
-                  f"'{_sample}' has no input for it and is SKIPPED "
-                  f"(uncalled4 needs pod5 or ^u; remora also needs pod5: ^r or ^pod5).",
-                  file=sys.stderr)
-    for _name, _members in MOD_POOLS.items():
-        _missing = [m for m in _members if not has_mod_input(_backend, m)]
-        if _missing:
-            print(f"WARNING: ^mod-pool {_name} is SKIPPED for backend {_backend}: "
-                  f"no input for {', '.join(_missing)}.", file=sys.stderr)
+# ----------------------------------------------------------------------------
+# Output names -> (sample scored, model used)
+# ----------------------------------------------------------------------------
+# A rate depends on the model, so the BAM's name alone is not always enough:
+#   {bam}                 a control, scored on its own model; or a treated BAM that
+#                         has one control
+#   {bam}_vs_{control}    a treated BAM with several controls, or one that is itself
+#                         the control of another pair
+#   {bam}_vs_{pool}       scored on a ^mod-pool model
+
+def _mod_scores():
+    scores = {}
+
+    def add(name, raw_sample, model):
+        if scores.setdefault(name, (raw_sample, model)) != (raw_sample, model):
+            raise ValueError(f"Two modification files would both be named '{name}'. "
+                             f"Rename one of the BAMs.")
+
+    all_controls = {control for _, control in RELATIONSHIPS.values()}
+    for rs in RAW_SAMPLES:
+        if rs in all_controls:
+            add(rs, rs, rs)
+        controls = sorted({c for t, c in RELATIONSHIPS.values() if t == rs})
+        plain = len(controls) == 1 and rs not in all_controls
+        for control in controls:
+            add(rs if plain else f"{rs}_vs_{control}", rs, control)
+    for treated, control in RELATIONSHIPS.values():
+        for pool, members in MOD_POOLS.items():
+            if control in members:
+                add(f"{treated}_vs_{pool}", treated, pool)
+                add(f"{control}_vs_{pool}", control, pool)
+    return scores
 
 
-def mod_sample_inputs(raw_sample, backend, genome):
-    """BAM, index and (remora) pod5 of one raw sample."""
-    supplied = get_uncalled4_bam(raw_sample)
-    bam = supplied or f"data/uncalled4/{genome}/{raw_sample}.bam"
-    pod5 = (mod_pod5(raw_sample) or []) if backend == "remora" else []
-    return bam, bam + ".bai", pod5
+MOD_SCORES = _mod_scores()
+
+MOD_SAMPLE_CONSTRAINT = _one_of(RAW_SAMPLES)
+MOD_MODEL_CONSTRAINT = _one_of(list(RAW_SAMPLES) + list(MOD_POOLS))
+MOD_THR_CONSTRAINT = r"(p|fpr)[0-9.eE-]+"
 
 
-def mod_inputs(wildcards):
-    bam, bai, pod5 = mod_sample_inputs(wildcards.raw_sample, wildcards.backend,
-                                       wildcards.genome)
-    inputs = {"bam": bam, "bai": bai,
-              "genome": f"resources/genomes/{wildcards.genome}.fa"}
-    if wildcards.backend == "remora":
-        inputs["pod5"] = pod5
-        if REMORA_LEVELS:
-            inputs["levels"] = REMORA_LEVELS
-    return inputs
+def modification_targets():
+    return [f"results/{RAW_GENOME[rs]}/error/modification/{backend}/{name}_{strand}.txt.gz"
+            for backend in MOD_BACKENDS
+            for name, (rs, _) in MOD_SCORES.items()
+            for strand in STRANDS]
 
 
-def mod_model_inputs(wildcards):
-    """Every member of the model: one sample (matched) or several (^mod-pool)."""
-    members = [mod_sample_inputs(m, wildcards.backend, wildcards.genome)
-               for m in model_members(wildcards.model)]
-    inputs = {"bam": [m[0] for m in members], "bai": [m[1] for m in members],
-              "genome": f"resources/genomes/{wildcards.genome}.fa"}
-    if wildcards.backend == "remora":
-        inputs["pod5"] = [m[2] for m in members]
-        if REMORA_LEVELS:
-            inputs["levels"] = REMORA_LEVELS
+# ----------------------------------------------------------------------------
+# Rule inputs and arguments
+# ----------------------------------------------------------------------------
+
+def mod_inputs_for(raw_samples, backend, genome):
+    """BAMs, indexes, FASTA and (remora) raw signal for one or more samples."""
+    bams = [sample_bam(rs) for rs in raw_samples]
+    inputs = {"bam": bams, "bai": [b + ".bai" for b in bams],
+              "genome": f"resources/genomes/{genome}.fa"}
+    if backend == "remora":
+        inputs["pod5"] = [POD5_PATHS[rs] for rs in raw_samples]
+        inputs["levels"] = REMORA_LEVELS
     return inputs
 
 
@@ -153,68 +110,101 @@ def mod_backend_args(wildcards, input):
     """Backend-specific arguments shared by the model and the calling script."""
     if wildcards.backend != "remora":
         return ""
-    args = f"--pod5 {input.pod5}"
-    if REMORA_LEVELS:
-        args += f" --levels {input.levels}"
-    return args
+    pod5 = [input.pod5] if isinstance(input.pod5, str) else input.pod5
+    return (f"--pod5 {' '.join(shlex.quote(p) for p in pod5)} "
+            f"--levels {shlex.quote(str(input.levels))}")
 
 
-def mod_half(wildcards):
+def half_to_score(raw_sample, model):
     """A sample that helped build the model is scored on the reads it held out."""
-    return "B" if wildcards.raw_sample in model_members(wildcards.model) else "all"
+    return "B" if raw_sample in model_members(model) else "all"
+
+
+def flank_arg(flank):
+    """Model error-mask flank: default (k-1), off, or a number of bases."""
+    return "" if flank == "default" else "--clean-flank -1" if flank == "off" else f"--clean-flank {flank}"
+
+
+def threshold_args(threshold, null_hists):
+    if threshold.startswith("fpr"):
+        return f"--fpr {threshold[3:]} --null-hist {null_hists}"
+    return f"--pval {threshold[1:]}"
+
+
+def null_hist_files(backend, genome, model):
+    """Held-out histograms of every model member, both strands: the null an fpr
+    threshold is read from. Nothing for a p-value threshold."""
+    if not MOD_THRESHOLD.startswith("fpr"):
+        return []
+    return [f"data/perbase_mod_null/{backend}/{genome}/{member}_vs_{model}_{strand}.hist.tsv"
+            for member in model_members(model) for strand in STRANDS]
 
 
 def mod_null_hists(wildcards):
-    """Held-out histograms of every model member, both strands - the null for an
-    fpr threshold. Nothing for a p-value threshold."""
-    if not wildcards.thr.startswith("fpr"):
-        return []
-    return [f"data/perbase_mod_null/{wildcards.backend}/{wildcards.genome}/"
-            f"{member}_vs_{wildcards.model}_{strand}.hist.tsv"
-            for member in model_members(wildcards.model)
-            for strand in STRANDS]
+    return null_hist_files(wildcards.backend, wildcards.genome,
+                           MOD_SCORES[wildcards.mod_name][1])
 
 
-def mod_threshold_args(wildcards, input):
-    if wildcards.thr.startswith("fpr"):
-        return f"--fpr {wildcards.thr[3:]} --null-hist {input.null}"
-    return f"--pval {wildcards.thr[1:]}"
+# ----------------------------------------------------------------------------
+# Rules
+# ----------------------------------------------------------------------------
 
-
-MOD_SAMPLE_CONSTRAINT = "|".join(re.escape(rs) for rs in RAW_SAMPLES) or "NONE"
-MOD_MODEL_CONSTRAINT = "|".join(
-    re.escape(m) for m in list(RAW_SAMPLES) + list(MOD_POOLS)) or "NONE"
-MOD_THR_CONSTRAINT = r"(p|fpr)[0-9.eE-]+"
+rule kmer_observations:
+    """Signal levels of every k-mer, from the half-A reads of one control or of every
+    member of a ^mod-pool. Streams the BAM to disk, so memory stays small and constant."""
+    input:
+        unpack(lambda wildcards: mod_inputs_for(
+            model_members(wildcards.model), wildcards.backend, wildcards.genome))
+    output:
+        obs=temp("data/kmer_observations/{backend}/{genome}/{model}.obs")
+    params:
+        backend_args=mod_backend_args,
+        max_obs=MOD_MAX_OBS,
+        flank=flank_arg(MOD_FLANK)
+    resources:
+        mem_mb=4000
+    log:
+        "logs/kmer_observations/{backend}/{genome}/{model}.log"
+    benchmark:
+        "benchmarks/phase2c/kmer_observations/{backend}/{genome}/{model}.tsv"
+    wildcard_constraints:
+        model=MOD_MODEL_CONSTRAINT
+    shell:
+        """
+        python3 workflow/scripts/kmer_observations.py \
+            --backend {wildcards.backend} \
+            -i {input.bam:q} \
+            -g {input.genome} \
+            {params.backend_args} \
+            --half A \
+            --max-obs-per-kmer {params.max_obs} \
+            {params.flank} \
+            -o {output.obs} \
+            2>&1 | tee {log}
+        """
 
 
 rule kmer_signal_model:
-    """Canonical per-k-mer signal model (n, mean, SD) from the half-A reads of one
-    control, or of every member of a ^mod-pool."""
+    """Per-k-mer signal model (n, mean, SD), computed one k-mer at a time."""
     input:
-        unpack(mod_model_inputs)
+        obs="data/kmer_observations/{backend}/{genome}/{model}.obs"
     output:
-        model="data/kmer_model/{backend}/{genome}/{model}.tsv"
+        model=temp("data/kmer_model/{backend}/{genome}/{model}.tsv")
     params:
-        backend_args=mod_backend_args,
-        mad=config.get("mod_mad", 15),
-        max_obs=config.get("mod_max_obs_per_kmer", 20000)
+        mad=MOD_MAD
+    resources:
+        mem_mb=2000
     log:
         "logs/kmer_model/{backend}/{genome}/{model}.log"
     benchmark:
         "benchmarks/phase2c/kmer_signal_model/{backend}/{genome}/{model}.tsv"
     wildcard_constraints:
-        backend="uncalled4|remora",
         model=MOD_MODEL_CONSTRAINT
     shell:
         """
         python3 workflow/scripts/kmer_signal_model.py \
-            --backend {wildcards.backend} \
-            -i {input.bam} \
-            -g {input.genome} \
-            {params.backend_args} \
-            --half A \
+            -i {input.obs} \
             --mad {params.mad} \
-            --max-obs-per-kmer {params.max_obs} \
             -o {output.model} \
             2>&1 | tee {log}
         """
@@ -222,36 +212,38 @@ rule kmer_signal_model:
 
 rule perbase_mod_null:
     """Null distribution of the calling statistic: a model member's held-out reads
-    scored against the model. Only requested for fpr thresholds."""
+    scored against the model. Only needed for fpr thresholds."""
     input:
-        unpack(mod_inputs),
+        unpack(lambda wildcards: mod_inputs_for(
+            [wildcards.raw_sample], wildcards.backend, wildcards.genome)),
         model="data/kmer_model/{backend}/{genome}/{model}.tsv"
     output:
-        hist="data/perbase_mod_null/{backend}/{genome}/{raw_sample}_vs_{model}_{strand}.hist.tsv"
+        hist=temp("data/perbase_mod_null/{backend}/{genome}/{raw_sample}_vs_{model}_{strand}.hist.tsv")
     params:
         backend_args=mod_backend_args,
-        min_obs=config.get("mod_min_kmer_obs", 30),
+        min_obs=MOD_MIN_KMER_OBS,
+        scale=MOD_SCALE,
         fisher_lag=MOD_FISHER_LAG
+    resources:
+        mem_mb=4000
     log:
         "logs/perbase_mod_null/{backend}/{genome}/{raw_sample}_vs_{model}_{strand}.log"
     benchmark:
         "benchmarks/phase2c/perbase_mod_null/{backend}/{genome}/{raw_sample}_vs_{model}_{strand}.tsv"
     wildcard_constraints:
-        backend="uncalled4|remora",
-        strand="for|rev",
-        raw_sample=MOD_SAMPLE_CONSTRAINT,
         model=MOD_MODEL_CONSTRAINT
     shell:
         """
         python3 workflow/scripts/perbase_mod_calls.py \
             --backend {wildcards.backend} \
-            -i {input.bam} \
+            -i {input.bam:q} \
             -g {input.genome} \
             {params.backend_args} \
             -m {input.model} \
             -s {wildcards.strand} \
             --half B \
             --min-kmer-obs {params.min_obs} \
+            --scale {params.scale} \
             --fisher-lag {params.fisher_lag} \
             --hist-out {output.hist} \
             2>&1 | tee {log}
@@ -259,36 +251,35 @@ rule perbase_mod_null:
 
 
 rule perbase_mod_calls:
-    """Score one sample strand against a k-mer model; modified fraction per position.
-    A sample that is part of the model is scored on its held-out half B.
-    """
+    """Fraction of reads called modified at each position of one sample strand."""
     input:
-        unpack(mod_inputs),
-        model="data/kmer_model/{backend}/{genome}/{model}.tsv",
+        unpack(lambda wildcards: mod_inputs_for(
+            [MOD_SCORES[wildcards.mod_name][0]], wildcards.backend, wildcards.genome)),
+        model=lambda wildcards: (f"data/kmer_model/{wildcards.backend}/{wildcards.genome}/"
+                                 f"{MOD_SCORES[wildcards.mod_name][1]}.tsv"),
         null=mod_null_hists
     output:
-        calls="data/perbase_mod/{backend}/{genome}/{thr}/{raw_sample}_vs_{model}_{strand}.txt.gz"
+        calls="results/{genome}/error/modification/{backend}/{mod_name}_{strand}.txt.gz"
     params:
         backend_args=mod_backend_args,
-        threshold_args=mod_threshold_args,
-        half=mod_half,
-        min_obs=config.get("mod_min_kmer_obs", 30),
+        threshold_args=lambda wildcards, input: threshold_args(MOD_THRESHOLD, input.null),
+        half=lambda wildcards: half_to_score(*MOD_SCORES[wildcards.mod_name]),
+        min_obs=MOD_MIN_KMER_OBS,
+        scale=MOD_SCALE,
         fisher_lag=MOD_FISHER_LAG
+    resources:
+        mem_mb=4000
     log:
-        "logs/perbase_mod/{backend}/{genome}/{thr}/{raw_sample}_vs_{model}_{strand}.log"
+        "logs/perbase_mod/{backend}/{genome}/{mod_name}_{strand}.log"
     benchmark:
-        "benchmarks/phase2c/perbase_mod_calls/{backend}/{genome}/{thr}/{raw_sample}_vs_{model}_{strand}.tsv"
+        "benchmarks/phase2c/perbase_mod_calls/{backend}/{genome}/{mod_name}_{strand}.tsv"
     wildcard_constraints:
-        backend="uncalled4|remora",
-        strand="for|rev",
-        thr=MOD_THR_CONSTRAINT,
-        raw_sample=MOD_SAMPLE_CONSTRAINT,
-        model=MOD_MODEL_CONSTRAINT
+        mod_name=_one_of(MOD_SCORES)
     shell:
         """
         python3 workflow/scripts/perbase_mod_calls.py \
             --backend {wildcards.backend} \
-            -i {input.bam} \
+            -i {input.bam:q} \
             -g {input.genome} \
             {params.backend_args} \
             -m {input.model} \
@@ -296,6 +287,7 @@ rule perbase_mod_calls:
             --half {params.half} \
             {params.threshold_args} \
             --min-kmer-obs {params.min_obs} \
+            --scale {params.scale} \
             --fisher-lag {params.fisher_lag} \
             -o {output.calls} \
             2>&1 | tee {log}

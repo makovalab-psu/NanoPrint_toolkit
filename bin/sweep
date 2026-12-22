@@ -1,0 +1,6 @@
+#!/bin/bash
+# sweep: compare modification-calling settings on a run set up by 'nanoprint config'.
+#   sweep config -o run/ [-t table.tsv];  sweep dry-run -o run/;  sweep run -o run/
+set -euo pipefail
+TOOLKIT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+exec python3 "$TOOLKIT_ROOT/workflow/scripts/nanoprint_cli.py" sweep "$@"

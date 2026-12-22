@@ -6,7 +6,7 @@ neither uncalled4 nor remora nor any real data.
 Everything downstream of "a read's (position, level, k-mer)" is shared by the two
 backends, so it is tested here on simulated reads fed through a stand-in source:
 the k-mer model, the MAD filter, the error mask, the z/p test, Fisher's method, the
-per-position accumulator, both command-line scripts end to end, and mod_reactivity.
+per-position accumulator, the command-line scripts end to end, and reactivity.py.
 
 What this does NOT test is the two backends themselves - that dtw.current / seq.kmer
 decode as expected from a real Uncalled4 BAM, and that Remora's per-base metric
@@ -28,10 +28,12 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "scripts"))
 import mod_calling_common as mc
+import kmer_observations
 import kmer_signal_model
 import perbase_mod_calls
-import mod_reactivity
-import perread_signal
+import perbase_current
+import reactivity
+import single_molecule
 
 K = 9
 SHIFT = 6
@@ -113,6 +115,31 @@ def run(module, argv, reads_for):
         module.open_source, sys.argv = old_open, old_argv
 
 
+def build_model(argv, reads_for):
+    """Both steps of a k-mer model. argv is kmer_observations.py's, with -o the model."""
+    argv = list(argv)
+    at = argv.index("-o") + 1
+    model, argv[at] = argv[at], argv[at] + ".obs"
+    run(kmer_observations, argv, reads_for)
+    old_argv, sys.argv = sys.argv, ["kmer_signal_model", "-i", argv[at], "-o", model]
+    try:
+        kmer_signal_model.main()
+    finally:
+        sys.argv = old_argv
+
+
+def summarise(chunks, mad_k, max_obs=0, seed=1, **sizes):
+    """Model table from (k-mers, levels) chunks, through a file on disk."""
+    path = os.path.join(tempfile.mkdtemp(prefix="kmer_obs_"), "x.obs")
+    w = mc.KmerObservationWriter(path, 9, max_obs, seed)
+    for name, value in sizes.items():
+        setattr(w, name, value)
+    for kmer, level in chunks:
+        w.add(np.asarray(kmer, dtype=np.int64), np.asarray(level, dtype=np.float64))
+    w.close({"kmer_len": 9})
+    return mc.summarise_observations(path, mad_k)[1]
+
+
 def read_table(path):
     with gzip.open(path, "rt") as fh:
         return [line.rstrip("\n").split("\t") for line in fh]
@@ -140,24 +167,58 @@ def test_error_mask():
 
 
 def test_model_and_mad():
-    b = mc.KmerModelBuilder(max_obs=0)
     vals = RNG.normal(5.0, 0.2, 2000)
-    b.add(np.full(2000, 11, dtype=np.int64), vals)
-    b.add(np.array([11, 11, 42], dtype=np.int64), np.array([500.0, -500.0, 1.0]))
-    t = b.finalize(15.0)
+    t = summarise([(np.full(2000, 11), vals), ([11, 11, 42], [500.0, -500.0, 1.0])], 15.0)
     assert list(t["kmer"]) == [11, 42]
     assert list(t["n"]) == [2000, 1] and list(t["n_outlier"]) == [2, 0]
-    assert abs(t["mean"][0] - vals.mean()) < 1e-9
-    assert abs(t["sd"][0] - vals.std(ddof=1)) < 1e-9
+    assert abs(t["mean"][0] - vals.mean()) < 1e-6           # levels are stored as float32
+    assert abs(t["sd"][0] - vals.std(ddof=1)) < 1e-6
     assert np.isnan(t["sd"][1])            # one observation: no SD, never scored
 
-    # the per-k-mer cap is a uniform sample, not "the first N"
-    b = mc.KmerModelBuilder(max_obs=500, seed=3)
-    for chunk in np.array_split(np.arange(100000, dtype=np.float64), 50):
-        b.add(np.zeros(chunk.size, dtype=np.int64), chunk)
-    t = b.finalize(1e9)
-    assert t["n"][0] == 500
-    assert 40000 < t["mean"][0] < 60000, t["mean"][0]
+
+def test_observation_file():
+    # Against a plain in-memory calculation: k-mers from every group, many small writes.
+    rng = np.random.default_rng(5)
+    pool = np.append(rng.choice(4 ** 9, 600, replace=False), [0, 4 ** 9 - 1])
+    chunks = [(k, k % 5 + rng.normal(0, 1, k.size))
+              for k in (rng.choice(pool, 700) for _ in range(200))]
+    t = summarise(chunks, 3.0, BATCH=1500, WRITE_AT=4000)
+    kmer = np.concatenate([c[0] for c in chunks])
+    level = np.concatenate([c[1] for c in chunks])
+    assert list(t["kmer"]) == sorted(set(kmer.tolist()))
+    for i, k in enumerate(t["kmer"]):
+        x = level[kmer == k]
+        dev = np.abs(x - np.median(x))
+        kept = x[dev <= 3.0 * np.median(dev)]
+        assert (t["n"][i], t["n_outlier"][i]) == (kept.size, x.size - kept.size)
+        assert abs(t["mean"][i] - kept.mean()) < 1e-6
+        assert abs(t["sd"][i] - kept.std(ddof=1)) < 1e-6
+        assert abs(t["median"][i] - np.median(x)) < 1e-6
+
+    # The cap is exact, and a uniform sample of the whole stream rather than its start:
+    # the level here is the arrival time, so each tenth of it should hold a tenth.
+    n, cap = 20000, 100
+    chunks = [(np.arange(200), np.full(200, i / n)) for i in range(n)]
+    path = os.path.join(tempfile.mkdtemp(prefix="kmer_obs_"), "u.obs")
+    w = mc.KmerObservationWriter(path, 9, cap, 3)
+    w.BATCH, w.WRITE_AT = 7000, 9000
+    for kmer, level in chunks:
+        w.add(kmer, level)
+    w.close({"kmer_len": 9})
+    _, t = mc.summarise_observations(path, 1e9)
+    assert set(t["n"]) == {cap}
+    assert abs(t["mean"].mean() - 0.5) < 0.01, t["mean"].mean()         # SE 0.002
+    assert abs(t["sd"].mean() - math.sqrt(1 / 12)) < 0.01, t["sd"].mean()
+
+    # A file whose writer was killed is refused, not read as a smaller model.
+    with open(path, "r+b") as fh:
+        fh.truncate(os.path.getsize(path) - 50)
+    try:
+        mc.summarise_observations(path, 15)
+    except SystemExit as exc:
+        assert "not a complete" in str(exc)
+    else:
+        raise AssertionError("a truncated observation file must be refused")
 
 
 def test_tuning_options():
@@ -166,10 +227,9 @@ def test_tuning_options():
     tmp = tempfile.mkdtemp(prefix="mod_calling_tune_")
     rng = np.random.default_rng(9)
     vals = np.concatenate([rng.normal(1.0, 0.1, 5000), rng.normal(1.0, 2.0, 250)])
-    b = mc.KmerModelBuilder(max_obs=0)
-    b.add(np.full(vals.size, 7, dtype=np.int64), vals)
+    table = summarise([(np.full(vals.size, 7), vals)], 1e9)
     path = os.path.join(tmp, "m.tsv")
-    mc.write_model(path, {"kmer_len": 9}, b.finalize(1e9))
+    mc.write_model(path, {"kmer_len": 9}, table)
     _, _, _, mean, sd = mc.load_model(path)
     _, _, _, med, rsd = mc.load_model(path, scale="mad")
     assert sd[0] > 0.3 and abs(rsd[0] - 0.1) < 0.02, (sd[0], rsd[0])
@@ -264,7 +324,7 @@ def test_end_to_end():
                for s in ("for", "rev")}
 
     model = os.path.join(tmp, "model.tsv")
-    run(kmer_signal_model, common + ["--half", "A", "-o", model],
+    build_model(common + ["--half", "A", "-o", model],
         lambda strand, bam: control["for"] + control["rev"])
     meta, m_kmer, m_n, m_mean, m_sd = mc.load_model(model)
     assert meta["backend"] == "uncalled4" and meta["kmer_len"] == "9"
@@ -316,31 +376,36 @@ def test_end_to_end():
         lambda s, bam: treated[s])
     assert read_table(only_reads) == read_table(os.path.join(tmp, "trt_for_reads.tsv.gz"))
 
-    # Per-read signal table: one row per read per position, in reference order
-    # within a read on either strand, joinable to the per-read calls by read name.
+    # Single-molecule table: per-read levels around a feature, joinable to the per-read
+    # calls by read name and position.
+    bed = os.path.join(tmp, "site.bed")
+    with open(bed, "w") as fh:
+        fh.write("oligoA\t40\t41\tsite\t0\t-\n")          # distance 0 = position 41
     for strand in ("for", "rev"):
         subset = [mc.ReadLevels(r.ref, r.start, r.read_id, r.pos, r.level, r.kmer, r.clean,
                                 {"level_sd": np.full(r.pos.size, 0.05),
                                  "dwell": np.full(r.pos.size, 12.0),
-                                 "model_diff": np.where(np.arange(r.pos.size) == 0,
-                                                        np.nan, 0.1)})
+                                 "model_diff": np.full(r.pos.size, 0.1)})
                   for r in treated[strand][:25]]
-        sig = os.path.join(tmp, f"signal_{strand}.tsv.gz")
-        run(perread_signal, common + ["-s", strand, "-o", sig], lambda s, bam: subset)
-        rows = read_table(sig)
-        assert rows[0] == ["read_id", "chr", "pos", "strand", "nt", "kmer", "level",
-                           "level_sd", "dwell", "model_diff"]
+        sm = os.path.join(tmp, f"sm_{strand}.txt.gz")
+        run(single_molecule, ["--error-type", "current_error"] + common
+            + ["-b", bed, "-u", "5", "-d", "3", "-o", sm],
+            lambda s, bam, subset=subset: subset if s == strand else [])
+        rows = read_table(sm)
+        assert rows[0] == ["read_id", "feature", "feature_start", "feature_strand", "distance",
+                           "chr", "pos", "strand", "genome_strand", "nt", "current",
+                           "current_sd", "dwell"]
         rows = rows[1:]
-        assert len(rows) == sum(r.pos.size for r in subset)
-        first = [r for r in rows if r[0] == subset[0].read_id]
-        assert [int(r[2]) for r in first] == sorted(int(x) + 1 for x in subset[0].pos)
-        assert {r[3] for r in rows} == {"-" if strand == "rev" else "+"}
-        assert all(r[4] == GENOME[r[1]][int(r[2]) - 1] for r in rows)
-        assert all(len(r[5]) == K and r[8] == "12" for r in rows)
-        assert sum(r[9] == "NA" for r in rows) == len(subset)
-    signal_ids = {(r[0], r[1], r[2]) for r in read_table(os.path.join(tmp, "signal_for.tsv.gz"))[1:]}
+        # A '-' feature: upstream is to the right, so the window is 38..46 (1-based).
+        expect = sum(int(np.sum((r.pos >= 37) & (r.pos <= 45))) for r in subset)
+        assert len(rows) == expect, (len(rows), expect)
+        assert all(int(r[4]) == 41 - int(r[6]) for r in rows)
+        assert {r[7] for r in rows} == {"+" if strand == "rev" else "-"}       # vs the feature
+        assert all(r[9] == GENOME["oligoA"][int(r[6]) - 1] for r in rows)
+        assert all(r[12] == "12" for r in rows)
+    sm_ids = {(r[0], r[5], r[6]) for r in read_table(os.path.join(tmp, "sm_for.txt.gz"))[1:]}
     call_ids = {(r[0], r[1], r[2]) for r in reads}
-    assert signal_ids <= call_ids
+    assert sm_ids <= call_ids
 
     # A model from the other backend must be refused.
     try:
@@ -394,7 +459,7 @@ def test_end_to_end():
     for name in batch:
         open(os.path.join(tmp, name), "w").close()
     pooled = os.path.join(tmp, "pooled.tsv")
-    run(kmer_signal_model,
+    build_model(
         ["--backend", "uncalled4", "-g", fasta, "--half", "A", "-o", pooled, "-i",
          os.path.join(tmp, "a.bam"), os.path.join(tmp, "b.bam")],
         lambda strand, bam: batch[os.path.basename(bam)])
@@ -407,7 +472,7 @@ def test_end_to_end():
     # complement) gives an empty model, and everything scored against it comes out
     # empty - without failing the workflow.
     empty_model = os.path.join(tmp, "empty_model.tsv")
-    run(kmer_signal_model, common + ["--half", "A", "-o", empty_model],
+    build_model(common + ["--half", "A", "-o", empty_model],
         lambda strand, bam: [])
     assert mc.load_model(empty_model)[1].size == 0
     empty_calls = os.path.join(tmp, "empty_calls.txt.gz")
@@ -428,11 +493,10 @@ def test_end_to_end():
     assert read_table(thin_calls) == []
     # A model with none of the sample's k-mers is a mismatch, and stays an error.
     other = os.path.join(tmp, "other_model.tsv")
-    b = mc.KmerModelBuilder(max_obs=0)
-    b.add(np.full(500, mc.kmer_to_code("AAAAAAAAA"), dtype=np.int64),
-          np.random.default_rng(2).normal(0, 1, 500))
+    table = summarise([(np.full(500, mc.kmer_to_code("AAAAAAAAA")),
+                        np.random.default_rng(2).normal(0, 1, 500))], 15)
     mc.write_model(other, {"backend": "uncalled4", "kmer_len": 9, "kmer_context": "6,2",
-                           "levels": "none"}, b.finalize(15))
+                           "levels": "none"}, table)
     try:
         run(perbase_mod_calls, common + ["-m", other, "-s", "for", "-o", thin_calls],
             lambda s, bam: treated[s][:50])
@@ -446,7 +510,7 @@ def test_end_to_end():
                            np.zeros(r.pos.size, dtype=bool))
              for r in control["for"][:20]]
     try:
-        run(kmer_signal_model, common + ["--half", "all", "-o", empty_model],
+        build_model(common + ["--half", "all", "-o", empty_model],
             lambda strand, bam: dirty)
     except SystemExit as exc:
         assert "none had an error-free" in str(exc)
@@ -456,11 +520,11 @@ def test_end_to_end():
     # Reactivity: merge across two contigs, treatment minus control.
     react = os.path.join(tmp, "react.txt.gz")
     old_argv = sys.argv
-    sys.argv = ["mod_reactivity", "-p", os.path.join(tmp, "trt_for.txt.gz"),
-                "-m", os.path.join(tmp, "ctrl_for.txt.gz"), "-g", fasta + ".fai",
+    sys.argv = ["reactivity", "-t", os.path.join(tmp, "trt_for.txt.gz"),
+                "-c", os.path.join(tmp, "ctrl_for.txt.gz"), "-g", fasta + ".fai",
                 "-o", react]
     try:
-        mod_reactivity.main()
+        reactivity.main()
     finally:
         sys.argv = old_argv
     rows = {(r[0], int(r[1])): r for r in read_table(react)}
@@ -469,6 +533,61 @@ def test_end_to_end():
     others = [float(r[3]) for key, r in rows.items()
               if key not in (("oligoA", 41), ("oligoA", 71))]
     assert max(abs(x) for x in others) < 0.03, max(abs(x) for x in others)
+
+
+def test_current():
+    """perbase_current.py against numpy, on reads that span several small windows."""
+    tmp = tempfile.mkdtemp(prefix="current_")
+    fasta = os.path.join(tmp, "g.fa")
+    with open(fasta, "w") as fh:
+        fh.writelines(f">{name}\n{seq}\n" for name, seq in GENOME.items())
+    import pysam
+    pysam.faidx(fasta)
+    bam = os.path.join(tmp, "placeholder.bam")
+    open(bam, "w").close()
+    reads = [r for contig in GENOME for r in simulate(contig, 60, False, prefix=contig,
+                                                      rng=np.random.default_rng(3))]
+    path = os.path.join(tmp, "cur.txt.gz")
+    run(perbase_current, ["--backend", "uncalled4", "-i", bam, "-g", fasta, "-s", "for",
+                          "-w", "7", "-o", path], lambda strand, b: reads)
+    seen = {}
+    for r in reads:
+        for p, x in zip(r.pos, r.level):
+            seen.setdefault((r.ref, int(p) + 1), []).append(x)
+    table = read_table(path)
+    assert [(r[0], int(r[1])) for r in table] == sorted(seen)
+    for r in table:
+        x = np.array(seen[r[0], int(r[1])])
+        assert r[2] == GENOME[r[0]][int(r[1]) - 1] and int(r[3]) == x.size
+        expect = [x.mean(), *np.quantile(x, [.25, .75, .025, .975]), (x ** 2).mean()]
+        assert np.allclose([float(v) for v in r[4:]], expect, atol=1.1e-6)
+
+
+def test_reactivity():
+    """Merge, markers, coverage cutoff, column choice and contig order (z before a)."""
+    tmp = tempfile.mkdtemp(prefix="react_")
+    def write(name, lines):
+        path = os.path.join(tmp, name)
+        with gzip.open(path, "wt") as fh:
+            fh.writelines("\t".join(map(str, f)) + "\n" for f in lines)
+        return path
+    fai = os.path.join(tmp, "g.fai")
+    with open(fai, "w") as fh:
+        fh.write("z\t10\na\t10\nonly_c\t10\n")
+    t = write("t.gz", [("z", 1, "A", 10, .5, 9), ("z", 2, "C", 9, .5, 9), ("z", 4, "T", 50, .1, 3),
+                       ("a", 1, "G", 20, .3, 1)])
+    c = write("c.gz", [("z", 1, "A", 10, .2, 4), ("z", 2, "C", 99, .5, 9), ("z", 3, "G", 5, .1, 1),
+                       ("a", 1, "G", 20, .3, 2), ("only_c", 7, "T", 20, .1, 1)])
+    for field, first, last in (("5", "0.300000", "0.000000"), ("6", "5.000000", "-1.000000")):
+        out = os.path.join(tmp, f"o{field}.gz")
+        old_argv, sys.argv = sys.argv, ["r", "-t", t, "-c", c, "-g", fai, "-o", out, "-f", field]
+        try:
+            reactivity.main()
+        finally:
+            sys.argv = old_argv
+        assert read_table(out) == [
+            ["z", "1", "A", first], ["z", "3", "G", "-999999"], ["z", "4", "T", "999999"],
+            ["a", "1", "G", last], ["only_c", "7", "T", "-999999"]]
 
 
 def test_bam_out():
@@ -512,7 +631,7 @@ def test_bam_out():
                            s == "rev") for s in ("for", "rev")}
     common = ["--backend", "uncalled4", "-i", bam, "-g", fasta]
     model = os.path.join(tmp, "model.tsv")
-    run(kmer_signal_model, common + ["--half", "A", "-o", model],
+    build_model(common + ["--half", "A", "-o", model],
         lambda strand, b: control["for"] + control["rev"])
 
     for strand in ("for", "rev"):

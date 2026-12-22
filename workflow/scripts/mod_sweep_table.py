@@ -25,13 +25,11 @@ have at least --min-cov reads:
                           realised on the held-out control
     frac_treated_mean
     reactivity_mean, reactivity_max, pos_of_max, nt_of_max
-    reactivity_mean_T, reactivity_mean_nonT, n_T
-                          split by the base on the read's strand: T on 'for', and
-                          on 'rev' an A in the nt column (nt is always the forward
-                          reference base, so a T on the reverse strand reads A).
-                          Permanganate reacts mainly with T, but one modified T
-                          shifts the current at its neighbours too, so non-T is
-                          not a clean negative.
+    reactivity_mean_A, _C, _G, _T, and n_A, n_C, n_G, n_T
+                          split by the base on the read's strand (nt is always the
+                          forward reference base, so a T on 'rev' is an A there).
+                          One modified base shifts the current at its neighbours
+                          too, so an unreactive base next to it is not at zero.
     reactivity_sd         spread of reactivity across positions
     n_reactive            positions with reactivity > 3 x background
   Then, pooled over every position both samples scored, whatever its coverage
@@ -42,12 +40,12 @@ have at least --min-cov reads:
     pooled_background     modified observations / observations, control
     pooled_frac_treated   the same, treated
     pooled_reactivity     pooled_frac_treated - pooled_background
-    pooled_reactivity_T, pooled_reactivity_nonT
+    pooled_reactivity_A, _C, _G, _T
     pooled_mean_z_treated, pooled_mean_z_control
     pooled_mean_absz_treated, pooled_mean_absz_control
                           threshold-free: the shift and the size of the signal change
-    pooled_absz_excess_T, pooled_absz_excess_nonT
-                          treated - control mean |z|, at T and at non-T
+    pooled_absz_excess_A, _C, _G, _T
+                          treated - control mean |z|, by base
     scope                 'all', or 'regions' for the extra row per contig written
                           over the --regions intervals only
   The pooled columns ignore that observations are not independent (neighbouring
@@ -96,14 +94,14 @@ POS_COLS = ["chr", "pos", "nt", "cov_treated", "cov_control", "frac_treated",
             "mean_absz_treated", "mean_absz_control"]
 SUM_COLS = ["chr", "n_positions", "cov_treated_median", "cov_control_median",
             "background", "frac_treated_mean", "reactivity_mean", "reactivity_max",
-            "pos_of_max", "nt_of_max", "reactivity_mean_T", "reactivity_mean_nonT",
-            "n_T", "reactivity_sd", "n_reactive"]
+            "pos_of_max", "nt_of_max", *(f"reactivity_mean_{b}" for b in "ACGT"),
+            *(f"n_{b}" for b in "ACGT"), "reactivity_sd", "n_reactive"]
 POOLED_COLS = ["n_shared", "obs_treated", "obs_control", "pooled_background",
-               "pooled_frac_treated", "pooled_reactivity", "pooled_reactivity_T",
-               "pooled_reactivity_nonT", "pooled_mean_z_treated",
+               "pooled_frac_treated", "pooled_reactivity",
+               *(f"pooled_reactivity_{b}" for b in "ACGT"), "pooled_mean_z_treated",
                "pooled_mean_z_control", "pooled_mean_absz_treated",
-               "pooled_mean_absz_control", "pooled_absz_excess_T",
-               "pooled_absz_excess_nonT", "scope"]
+               "pooled_mean_absz_control", *(f"pooled_absz_excess_{b}" for b in "ACGT"),
+               "scope"]
 
 
 def parse_args():
@@ -267,11 +265,11 @@ def join(t, c):
     return pos, sides[0][0], sides[1][0], sides[0][1], sides[1][1]
 
 
-def pooled(mask, is_t, ta, ca):
+def pooled(mask, by_base, ta, ca):
     """The observation-weighted columns over the positions in mask."""
     n = int(mask.sum())
     if n == 0:
-        return [str(n)] + [""] * 13
+        return [str(n)] + [""] * (len(POOLED_COLS) - 2)     # all but n_shared and scope
 
     def frac(side, m):
         obs = int(side["cov"][m].sum())
@@ -284,26 +282,25 @@ def pooled(mask, is_t, ta, ca):
     def diff(a, b):
         return None if a is None or b is None else a - b
 
-    mt, mn = mask & is_t, mask & ~is_t
+    bases = [mask & by_base[b] for b in "ACGT"]
     bg, ft = frac(ca, mask), frac(ta, mask)
     return [str(n), str(int(ta["cov"][mask].sum())), str(int(ca["cov"][mask].sum())),
             fmt(bg), fmt(ft), fmt(diff(ft, bg)),
-            fmt(diff(frac(ta, mt), frac(ca, mt))), fmt(diff(frac(ta, mn), frac(ca, mn))),
+            *(fmt(diff(frac(ta, m), frac(ca, m))) for m in bases),
             fmt(weighted(ta, "z", mask)), fmt(weighted(ca, "z", mask)),
             fmt(weighted(ta, "absz", mask)), fmt(weighted(ca, "absz", mask)),
-            fmt(diff(weighted(ta, "absz", mt), weighted(ca, "absz", mt))),
-            fmt(diff(weighted(ta, "absz", mn), weighted(ca, "absz", mn)))]
+            *(fmt(diff(weighted(ta, "absz", m), weighted(ca, "absz", m))) for m in bases)]
 
 
-def per_position(mask, pos, nt, is_t, ta, ca):
+def per_position(mask, pos, nt, by_base, ta, ca):
     """The per-position (min-cov) columns over the positions in mask."""
     n = int(mask.sum())
     if n == 0:
-        return [str(n)] + [""] * 13
+        return [str(n)] + [""] * (len(SUM_COLS) - 2)        # all but chr and n_positions
     react = ta["frac"][mask] - ca["frac"][mask]
     background = fmean(ca["frac"][mask])
     best = int(np.argmax(react))   # first of equal maxima, as max() picked
-    at_t, not_t = react[is_t[mask]], react[~is_t[mask]]
+    at_base = [react[by_base[b][mask]] for b in "ACGT"]
     if react.size > 1:
         mean = fmean(react)
         sd = math.sqrt(math.fsum(((react - mean) ** 2).tolist()) / (react.size - 1))
@@ -313,8 +310,8 @@ def per_position(mask, pos, nt, is_t, ta, ca):
             fmt(background), fmt(fmean(ta["frac"][mask])), fmt(fmean(react)),
             fmt(float(react[best])), str(int(pos[mask][best])),
             nt[mask][best].decode(),
-            fmt(fmean(at_t) if at_t.size else None),
-            fmt(fmean(not_t) if not_t.size else None), str(int(at_t.size)), fmt(sd),
+            *(fmt(fmean(r) if r.size else None) for r in at_base),
+            *(str(int(r.size)) for r in at_base), fmt(sd),
             str(int(np.sum(react > 3 * background)))]
 
 
@@ -332,7 +329,8 @@ def process_unit(args):
         nt = np.where(has_t, ta["nt"], ca["nt"])
         # nt is the forward reference base on both strands; a T on the reverse
         # strand is an A there (js4037: testing for T on 'rev' swapped the split).
-        is_t = nt == (b"A" if unit.get("strand") == "rev" else b"T")
+        forward = "TGCA" if unit.get("strand") == "rev" else "ACGT"
+        by_base = {b: nt == f.encode() for b, f in zip("ACGT", forward)}
         shared = has_t & has_c
         enough = shared & (ta["cov"] >= min_cov) & (ca["cov"] >= min_cov)
 
@@ -360,8 +358,8 @@ def process_unit(args):
             scopes.append(("regions", in_regions(contig, pos, regions)))
         for scope, sel in scopes:
             sum_lines.append("\t".join(
-                meta + [contig] + per_position(enough & sel, pos, nt, is_t, ta, ca)
-                + pooled(shared & sel, is_t, ta, ca) + [scope]))
+                meta + [contig] + per_position(enough & sel, pos, nt, by_base, ta, ca)
+                + pooled(shared & sel, by_base, ta, ca) + [scope]))
     empty = not treated.contigs and not control.contigs
     return pos_lines, sum_lines, n_rows, empty
 

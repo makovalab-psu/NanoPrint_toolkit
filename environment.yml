@@ -1,79 +1,46 @@
+# NanoPrint environment. Create it with mamba, which takes a minute or two; conda's
+# old 'classic' solver can spend a very long time on this list (js4041):
+#
+#   mamba env create -f environment.yml
+#   conda activate nanoprint
+#
+# Tested 2026-12-22. Two things learned that the list below depends on:
+#  - pod5 comes from PyPI. The bioconda build of pod5 0.3.49 cannot read VBZ-compressed
+#    signal (every MinKNOW pod5): with pyarrow 22 it sees the signal column as uncompressed
+#    and fails with "'pyarrow.lib.ExtensionScalar' object has no attribute 'values'". The
+#    PyPI build of the same version reads it.
+#  - uncalled4 is only on PyPI, as source code, so pip compiles it; pybind11 and a C++
+#    compiler are listed for that. It compiles with gcc on Linux (Hermes, Roar). It does
+#    NOT compile with Apple clang on macOS (uncalled4 4.1.0, src/cpp/intervals.hpp:167), so
+#    on a Mac this environment fails at the pip step: run the pipeline on Linux.
+#  - setuptools must stay below 82: uncalled4 imports pkg_resources, which 82 removed.
+#
+# Not here: dorado (nanoprint preprocess; https://github.com/nanoporetech/dorado/releases)
+# and clair3 (variants; its own environment, e.g. 'mamba create -n clair3 -c bioconda clair3',
+# plus a model downloaded by hand). For the optional Remora backend, afterwards:
+#   pip install ont-remora==3.3.0 && pip install "setuptools>=77.0.3,<81"
 name: nanoprint
 channels:
   - conda-forge
   - bioconda
-  - defaults
 dependencies:
-  # Workflow engine
+  - python=3.12
+  - pip
+  - setuptools<81
   - snakemake
-
-  # Alignment and BAM processing
   - samtools
-  - minimap2
-  - seqtk
-
-  # Genomic interval tools
-  - bedtools
-  - ucsc-bedgraphtobigwig
-  - ucsc-bigwigtobedgraph
-
-  # Text processing utilities
-  - gawk
-  - bc
-
-  # Python
-  - python>=3.8
+  - minimap2                # nanoprint preprocess
   - pysam
-  # numpy<2 is what ont-remora requires (remora backend of ^mod-calls). Nothing in
-  # the toolkit needs numpy 2; pandas is no longer used by any script and is kept
-  # only as a utility, so it does not constrain this.
-  - numpy<2
+  - numpy<2                 # ont-remora (the optional Remora backend) needs numpy 1
   - pandas
-
-  # Pore model signal alignment (pod5 mode)
-  # dorado: download binary from https://github.com/nanoporetech/dorado/releases
-  #   (GPU basecaller; not on conda)
-  #
-  # After conda env create, install uncalled4 and pod5 via pip:
-  #   pip install setuptools==69.5.1        # required — newer setuptools breaks uncalled4 build
-  #   pip install uncalled4
-  #   pip install pod5
-  #
-  # KNOWN HAZARD, currently unpinnable: in js4007 (2026-03-25) lib-pod5 >=0.3.33 with
-  # pyarrow >=20 deadlocked inside uncalled4's C extension while reading POD5 signal —
-  # an indefinite hang, no error message, no crash.
-  # The old remedy pinned pod5==0.3.10 + pyarrow<15. That no longer installs: lib-pod5
-  # 0.3.10 is not on PyPI, and current pod5 requires pyarrow >=20, so the pin is not
-  # satisfiable (js4026, 2026-08-24 — nanoprint2 resolves to pyarrow 22).
-  # It did NOT reproduce in js4022 (Sep 2026): `nanoprint preprocess` on hermes ran
-  # `uncalled4 align` over 1690 pod5 files / 27.7 M reads to completion, reading POD5
-  # signal throughout. That is strong evidence the deadlock is gone -- but the pyarrow
-  # version in that hermes env was never recorded, so it is not proof for a fresh env.
-  # On the first pod5 run in a new env, watch for uncalled4 sitting near 0% CPU
-  # producing no output; if it hangs that way, this is the cause. Note that near-zero
-  # CPU on the MAIN uncalled4 process is normal (workers do the DTW) -- check the child
-  # processes and whether the output BAM is still growing before concluding it hung.
-  # Only POD5 reading is affected — `uncalled4 convert` on an existing Uncalled4 BAM
-  # reads DTW tags and never opens a pod5.
-
-  # Direct modification calling, remora backend only (^mod-calls remora):
-  #   pip install ont-remora==3.3.0     # the version the backend was written against
-  # It pulls torch, polars and parasail, and requires numpy<2 (pinned above).
-  # The uncalled4 backend needs nothing beyond uncalled4 itself.
-  #
-  # SETUPTOOLS, AFTER ALL OF THE ABOVE (js4031, 2026-10-07, hermes, python 3.12):
-  #   pip install "setuptools>=77.0.3,<81"
-  # Three constraints meet here. uncalled4 needs setuptools==69.5.1 to BUILD. torch
-  # (via ont-remora) upgrades setuptools - to 84 on that day - and requires >=77.0.3.
-  # And uncalled4 at IMPORT pulls in ont_fast5_api, which needs pkg_resources, removed
-  # from setuptools 82: `ModuleNotFoundError: No module named 'pkg_resources'`.
-  # 77.0.3 - 80.x satisfies the last two, and the build pin no longer matters once
-  # uncalled4 is installed. Verified with setuptools 80.10.2, torch 2.14.1, remora
-  # 3.3.0, numpy 1.26.4. Reinstalling uncalled4 means 69.5.1 again, then this range.
-  # The "pkg_resources is deprecated" warning on import is expected.
-
-  # R and packages
-  - r-base
-  - r-ggplot2
-  - r-dplyr
-  - r-gridextra
+  - scipy
+  - plotly                  # the HTML report
+  - ucsc-bedgraphtobigwig   # reactivity and natural-modification bigWigs
+  - ucsc-bedtobigbed        # variant bigBeds
+  - ont-modkit              # natural modification
+  - pybind11                # to compile uncalled4
+  - cxx-compiler
+  - zlib
+  - pip:
+    - pod5
+    - uncalled4

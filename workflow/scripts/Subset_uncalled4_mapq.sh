@@ -1,9 +1,8 @@
 #!/bin/bash
 
 # Description: Raise the MAPQ floor of an Uncalled4 BAM that was filtered at a lower
-# MAPQ (a ^u input), keeping every tag - the DTW tags included. Used by the
-# modification-calling sweep to put a ^u sample into sets at a higher MAPQ without
-# re-aligning signal: Uncalled4 aligns each read on its own, so the reads that pass
+# MAPQ (a ^u input), keeping every tag - the DTW tags included. Used for
+# ^filter-mapq and by the modification-calling sweep, so neither has to re-align signal: Uncalled4 aligns each read on its own, so the reads that pass
 # MAPQ >= N carry the same DTW whichever other reads were aligned with them.
 # Usage: ./Subset_uncalled4_mapq.sh -i <uncalled4.bam> -o <output.bam> -q <min_mapq> [-t <threads>]
 #
