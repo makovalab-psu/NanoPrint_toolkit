@@ -5,19 +5,14 @@
 # every set side by side. Meant for small datasets (model oligos, plasmids) where
 # the defaults can be tuned cheaply before they are applied to a genome.
 #
-# It sits on top of a finished main workflow and does not touch its outputs:
-# everything is written under sweep/. It reads the main workflow's
-# data/aligned_reads/ BAMs, pod5 paths, relationships and ^mod-pool definitions.
+# It needs the Snakefile CONFIG.sh generates (for the samples, pairs and genomes) but
+# no output of the main workflow: it reads the supplied Uncalled4 BAMs and writes only
+# under sweep/.
 #
-#   ./workflow/scripts/CONFIG.sh -i CONFIG -o Snakefile      # as usual
-#   snakemake -s workflow/sweeps/mod_sweep.smk --cores 30 --keep-going \
-#       --rerun-triggers mtime \
-#       --config sweep_table=workflow/sweeps/mod_sweep_example.tsv
-#
-# --rerun-triggers mtime: this file includes the main workflow, so without it a
-# main rule whose code or params changed since its outputs were built (as
-# filter_alignments did when filter_mapq was added) is rebuilt along with everything
-# downstream of it, although the sweep only wants to read those files.
+# Normally run through 'sweep config / dry-run / run' on a folder set up by 'nanoprint
+# config'. By hand, from that folder:
+#   snakemake -s workflow/sweeps/mod_sweep.smk --cores 8 --keep-going \
+#       --config sweep_table=workflow/sweeps/mod_sweep_default.tsv
 #
 # Sweep table: tab-separated, one parameter set per row, '#' lines ignored.
 #   set           name of the parameter set (unique; used in the output tables)
@@ -36,12 +31,9 @@
 #   sweep_relationships=a,b       only these relationship samples (default: all)
 #   sweep_genomes=g1,g2           only these genomes (default: all)
 #   sweep_pools=true              also score against every ^mod-pool the control is in
-#   filter_mapq=<N>               the MAPQ the MAIN workflow was run with, if it was
-#                                 given by --config and not by ^filter-mapq;
-#                                 sets of that MAPQ reuse its Uncalled4 BAMs
 #   sweep_min_cov=<N>             coverage both samples need for a position to enter
 #                                 the per-position summary columns (default:
-#                                 reactivity_cov_threshold, 10). The pooled columns
+#                                 ^min-cov, 10). The pooled columns
 #                                 use every position both samples scored.
 #   sweep_position_rows=auto|all|none
 #                                 rows of positions.tsv.gz (default auto: all for
@@ -60,12 +52,13 @@
 #   sweep_read_min_scored=<N>     reads with fewer scored positions are left out of
 #                                 that comparison (default 1000)
 #
-# Genomes. A ^u sample (already Uncalled4-aligned) has no pre-filter reads, so a set
-# BELOW the main workflow's MAPQ cannot include it. A set ABOVE it can: the supplied
-# BAM is filtered to the higher MAPQ (sweep_subset_uncalled4) - the DTW of a read
-# does not depend on which other reads were aligned with it. The model cap (max_obs)
-# matters on a genome: all 262,144 9-mers are present, so use ~1000, not the 20,000
-# chosen on oligos (js4033).
+# MAPQ. A set filters the supplied BAM to its MAPQ (sweep_subset_uncalled4); a read's
+# DTW does not depend on which other reads were aligned with it. mapq 0 uses the BAM as
+# it is - so if preprocess was run with -q above 0, sets below that value are all the
+# same data. Run preprocess with -q 0 to sweep the filter.
+#
+# Genomes. The model cap (max_obs) sets the size of the intermediate observation file:
+# all 262,144 9-mers are present, so use ~1000, not the 20,000 chosen on oligos (js4033).
 #
 # Outputs:
 #   sweep/tables/<name>/positions.tsv.gz   one row per set x relationship x position
@@ -81,10 +74,11 @@
 # a model share the files, and a second sweep reuses whatever the first one built.
 
 import os
+import sys
 import csv
 import re
 
-SWEEP_TABLE = config.get("sweep_table", "workflow/sweeps/mod_sweep_example.tsv")
+SWEEP_TABLE = config.get("sweep_table", "workflow/sweeps/mod_sweep_default.tsv")
 SWEEP_NAME = config.get(
     "sweep_name", os.path.splitext(os.path.basename(SWEEP_TABLE))[0])
 SWEEP_COLUMNS = ["set", "backend", "mapq", "mad", "max_obs", "flank", "scale",
@@ -149,6 +143,8 @@ def sweep_units():
     for row in SWEEP_SETS:
         for genome in genomes:
             for sample in relationships:
+                if PAIR_GENOME[sample] != genome:
+                    continue
                 treatment, control = get_treatment(sample), get_control(sample)
                 if not (has_mod_input(row["backend"], treatment)
                         and has_mod_input(row["backend"], control)):
@@ -212,32 +208,26 @@ rule sweep_all:
         [f"sweep/tables/{SWEEP_NAME}/reads_summary.tsv"] if SWEEP_READ_SETS else []
 
 
-# The main workflow: sample names, relationships, pod5 paths, pools, and the
-# helper functions of phases 0 and 2c. Its 'rule all' is not the target here.
+# The main workflow: sample names, pairs, pod5 paths, pools, and the helper functions
+# of common.smk and phase 2c. Its 'rule all' is not the target here.
 include: os.path.abspath(config.get("main_snakefile", "Snakefile"))
 
+# Remora needs raw signal and its level table. Without them its rows are skipped, so the
+# default table works for any run.
 if REMORA_LEVELS == "" and any(row["backend"] == "remora" for row in SWEEP_SETS):
-    raise ValueError("The sweep table has remora sets but CONFIG has no ^remora-levels "
-                     "line. The remora backend is not usable without the level table.")
-
-# MAPQ the main workflow filtered at. Sets at this MAPQ reuse its Uncalled4 BAMs
-# instead of re-aligning signal, which also makes them the exact baseline.
-MAIN_FILTER_MAPQ = int(config.get("filter_mapq", FILTER_MAPQ))
+    _skipped = [row["set"] for row in SWEEP_SETS if row["backend"] == "remora"]
+    SWEEP_SETS = [row for row in SWEEP_SETS if row["backend"] != "remora"]
+    print(f"Note: {len(_skipped)} remora set(s) skipped; this run has no Remora set up "
+          f"(nanoprint config --remora-backend).", file=sys.stderr)
+    if not SWEEP_SETS:
+        raise ValueError("Every set in the sweep table uses remora, and this run has no Remora set up.")
 
 
 def sweep_sample_bam(raw_sample, genome, mapq):
     """Uncalled4 BAM of one sample at one filter setting."""
-    supplied = get_uncalled4_bam(raw_sample)
-    if int(mapq) == MAIN_FILTER_MAPQ:
-        return supplied or f"data/uncalled4/{genome}/{raw_sample}.bam"
-    if supplied:
-        if int(mapq) < MAIN_FILTER_MAPQ:
-            raise ValueError(
-                f"{raw_sample} was supplied already Uncalled4-aligned (^u) at MAPQ >= "
-                f"{MAIN_FILTER_MAPQ}, so its lower-MAPQ reads do not exist and it cannot "
-                f"be in a mapq={mapq} set. Sets at mapq >= {MAIN_FILTER_MAPQ} can include it.")
-        return f"sweep/uncalled4_subset/mapq{mapq}/{genome}/{raw_sample}.bam"
-    return f"sweep/uncalled4/mapq{mapq}/{genome}/{raw_sample}.bam"
+    if int(mapq) == 0:
+        return UNCALLED4_PATHS[raw_sample]
+    return f"sweep/uncalled4_subset/mapq{mapq}/{genome}/{raw_sample}.bam"
 
 
 def sweep_inputs(raw_samples, wildcards):
@@ -245,7 +235,7 @@ def sweep_inputs(raw_samples, wildcards):
     inputs = {"bam": bams, "bai": [b + ".bai" for b in bams],
               "genome": f"resources/genomes/{wildcards.genome}.fa"}
     if wildcards.backend == "remora":
-        inputs["pod5"] = [mod_pod5(rs) or [] for rs in raw_samples]
+        inputs["pod5"] = [POD5_PATHS[rs] for rs in raw_samples]
         inputs["levels"] = REMORA_LEVELS
     return inputs
 
@@ -257,6 +247,7 @@ def sweep_flank_arg(wildcards):
 
 
 SWEEP_MODEL_DIR = "sweep/kmer_model/{backend}/mapq{mapq}/mad{mad}_cap{cap}_flank{flank}/{genome}"
+SWEEP_OBS_DIR = "sweep/kmer_observations/{backend}/mapq{mapq}/cap{cap}_flank{flank}/{genome}"
 SWEEP_CALL_DIR = ("{backend}/mapq{mapq}/mad{mad}_cap{cap}_flank{flank}/"
                   "{thr}_min{min_obs}_fl{lag}_{scale}/{genome}")
 SWEEP_NULL_DIR = ("{backend}/mapq{mapq}/mad{mad}_cap{cap}_flank{flank}/"
@@ -272,61 +263,19 @@ wildcard_constraints:
     scale="sd|mad"
 
 
-rule sweep_filter_alignments:
-    """Re-filter the main workflow's aligned reads at another minimum MAPQ."""
-    input:
-        bam="data/aligned_reads/{genome}/{raw_sample}.bam"
-    output:
-        bam="sweep/filtered_alignments/mapq{mapq}/{genome}/{raw_sample}.bam"
-    log:
-        "logs/sweep/filter_alignments/mapq{mapq}/{genome}/{raw_sample}.log"
-    benchmark:
-        "benchmarks/sweep/filter_alignments/mapq{mapq}/{genome}/{raw_sample}.tsv"
-    wildcard_constraints:
-        raw_sample=MOD_SAMPLE_CONSTRAINT
-    shell:
-        """
-        workflow/scripts/Filter_alignments.sh \
-            -i {input.bam} \
-            -o {output.bam} \
-            -q {wildcards.mapq} \
-            2>&1 | tee {log}
-        """
+def sweep_half(wildcards):
+    return half_to_score(wildcards.raw_sample, wildcards.model)
 
 
-rule sweep_uncalled4_align:
-    """Signal-align the re-filtered reads (same script and settings as phase 0)."""
-    input:
-        bam="sweep/filtered_alignments/mapq{mapq}/{genome}/{raw_sample}.bam",
-        pod5=lambda wildcards: pod5_input(wildcards.raw_sample),
-        genome="resources/genomes/{genome}.fa"
-    output:
-        bam="sweep/uncalled4/mapq{mapq}/{genome}/{raw_sample}.bam",
-        bai="sweep/uncalled4/mapq{mapq}/{genome}/{raw_sample}.bam.bai"
-    log:
-        "logs/sweep/uncalled4_align/mapq{mapq}/{genome}/{raw_sample}.log"
-    benchmark:
-        "benchmarks/sweep/uncalled4_align/mapq{mapq}/{genome}/{raw_sample}.tsv"
-    wildcard_constraints:
-        raw_sample=MOD_SAMPLE_CONSTRAINT
-    threads: 8
-    shell:
-        """
-        workflow/scripts/Uncalled4_align.sh \
-            -i {input.bam} \
-            -p {input.pod5} \
-            -g {input.genome} \
-            -o {output.bam} \
-            -t {threads} \
-            2>&1 | tee {log}
-        """
+def sweep_threshold_args(wildcards, input):
+    return threshold_args(wildcards.thr, input.null)
 
 
 rule sweep_subset_uncalled4:
-    """Raise the MAPQ floor of a supplied (^u) Uncalled4 BAM; DTW tags are kept."""
+    """Filter a supplied Uncalled4 BAM to a minimum MAPQ; every tag is kept."""
     input:
-        bam=lambda wildcards: get_uncalled4_bam(wildcards.raw_sample),
-        bai=lambda wildcards: get_uncalled4_bam(wildcards.raw_sample) + ".bai"
+        bam=lambda wildcards: UNCALLED4_PATHS[wildcards.raw_sample],
+        bai=lambda wildcards: UNCALLED4_PATHS[wildcards.raw_sample] + ".bai"
     output:
         bam="sweep/uncalled4_subset/mapq{mapq}/{genome}/{raw_sample}.bam",
         bai="sweep/uncalled4_subset/mapq{mapq}/{genome}/{raw_sample}.bam.bai"
@@ -335,12 +284,12 @@ rule sweep_subset_uncalled4:
     benchmark:
         "benchmarks/sweep/subset_uncalled4/mapq{mapq}/{genome}/{raw_sample}.tsv"
     wildcard_constraints:
-        raw_sample="|".join(re.escape(rs) for rs in UNCALLED4_PATHS) or "NONE"
+        raw_sample=MOD_SAMPLE_CONSTRAINT
     threads: 4
     shell:
         """
         workflow/scripts/Subset_uncalled4_mapq.sh \
-            -i {input.bam} \
+            -i {input.bam:q} \
             -o {output.bam} \
             -q {wildcards.mapq} \
             -t {threads} \
@@ -348,15 +297,44 @@ rule sweep_subset_uncalled4:
         """
 
 
-rule sweep_kmer_signal_model:
-    """K-mer model for one filter setting and one set of model options."""
+rule sweep_kmer_observations:
+    """Signal levels of every k-mer at one filter, cap and flank. Sets that differ only
+    in mad share this file."""
     input:
         unpack(lambda wildcards: sweep_inputs(model_members(wildcards.model), wildcards))
     output:
-        model=SWEEP_MODEL_DIR + "/{model}.tsv"
+        obs=temp(SWEEP_OBS_DIR + "/{model}.obs")
     params:
         backend_args=mod_backend_args,
         flank=sweep_flank_arg
+    log:
+        "logs/" + SWEEP_OBS_DIR + "/{model}.log"
+    benchmark:
+        "benchmarks/" + SWEEP_OBS_DIR + "/{model}.tsv"
+    wildcard_constraints:
+        backend="uncalled4|remora",
+        model=MOD_MODEL_CONSTRAINT
+    shell:
+        """
+        python3 workflow/scripts/kmer_observations.py \
+            --backend {wildcards.backend} \
+            -i {input.bam:q} \
+            -g {input.genome} \
+            {params.backend_args} \
+            --half A \
+            --max-obs-per-kmer {wildcards.cap} \
+            {params.flank} \
+            -o {output.obs} \
+            2>&1 | tee {log}
+        """
+
+
+rule sweep_kmer_signal_model:
+    """K-mer model for one filter setting and one set of model options."""
+    input:
+        obs=SWEEP_OBS_DIR + "/{model}.obs"
+    output:
+        model=SWEEP_MODEL_DIR + "/{model}.tsv"
     log:
         "logs/" + SWEEP_MODEL_DIR + "/{model}.log"
     benchmark:
@@ -367,14 +345,8 @@ rule sweep_kmer_signal_model:
     shell:
         """
         python3 workflow/scripts/kmer_signal_model.py \
-            --backend {wildcards.backend} \
-            -i {input.bam} \
-            -g {input.genome} \
-            {params.backend_args} \
-            --half A \
+            -i {input.obs} \
             --mad {wildcards.mad} \
-            --max-obs-per-kmer {wildcards.cap} \
-            {params.flank} \
             -o {output.model} \
             2>&1 | tee {log}
         """
@@ -402,7 +374,7 @@ rule sweep_perbase_mod_null:
         """
         python3 workflow/scripts/perbase_mod_calls.py \
             --backend {wildcards.backend} \
-            -i {input.bam} \
+            -i {input.bam:q} \
             -g {input.genome} \
             {params.backend_args} \
             -m {input.model} \
@@ -437,8 +409,8 @@ rule sweep_perbase_mod_calls:
         calls="sweep/perbase_mod/" + SWEEP_CALL_DIR + "/{raw_sample}_vs_{model}_{strand}.txt.gz"
     params:
         backend_args=mod_backend_args,
-        threshold_args=mod_threshold_args,
-        half=mod_half
+        threshold_args=sweep_threshold_args,
+        half=sweep_half
     log:
         "logs/sweep/perbase_mod/" + SWEEP_CALL_DIR + "/{raw_sample}_vs_{model}_{strand}.log"
     benchmark:
@@ -453,7 +425,7 @@ rule sweep_perbase_mod_calls:
         """
         python3 workflow/scripts/perbase_mod_calls.py \
             --backend {wildcards.backend} \
-            -i {input.bam} \
+            -i {input.bam:q} \
             -g {input.genome} \
             {params.backend_args} \
             -m {input.model} \
@@ -479,7 +451,7 @@ rule sweep_table:
         positions="sweep/tables/{name}/positions.tsv.gz",
         summary="sweep/tables/{name}/summary.tsv"
     params:
-        cov=config.get("sweep_min_cov", config.get("reactivity_cov_threshold", 10)),
+        cov=config.get("sweep_min_cov", MIN_COV),
         rows=config.get("sweep_position_rows", "auto"),
         regions=lambda wildcards, input: f"--regions {input.regions}" if input.regions else ""
     log:
@@ -513,8 +485,8 @@ rule sweep_read_summary:
         reads="sweep/read_summary/" + SWEEP_CALL_DIR + "/{raw_sample}_vs_{model}_{strand}.reads.tsv.gz"
     params:
         backend_args=mod_backend_args,
-        threshold_args=mod_threshold_args,
-        half=mod_half
+        threshold_args=sweep_threshold_args,
+        half=sweep_half
     log:
         "logs/sweep/read_summary/" + SWEEP_CALL_DIR + "/{raw_sample}_vs_{model}_{strand}.log"
     benchmark:
@@ -529,7 +501,7 @@ rule sweep_read_summary:
         """
         python3 workflow/scripts/perbase_mod_calls.py \
             --backend {wildcards.backend} \
-            -i {input.bam} \
+            -i {input.bam:q} \
             -g {input.genome} \
             {params.backend_args} \
             -m {input.model} \

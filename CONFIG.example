@@ -1,116 +1,75 @@
-#Genomes, place in resources/genomes/
-^g	test_genome.fa
+# NanoPrint CONFIG. Fields are separated by TABS. Lines starting with # are ignored.
+# Only ^g and ^u are required.
 
-#Features to annotate, place in resources/features/
-#^f	bed file	n_windows	window_size
-^f	g4Discovery.bed	1000	10
+# Reference genome, in resources/genomes/. It must be the FASTA the BAMs were aligned
+# to: contig names, lengths and order are checked. One line per genome.
+^g	Bsub_PLBS338.fa
 
-#Mean bedgraph window sizes
-^a	1000
+# Treated/control pairs: pair name, treated BAM, control BAM. Every BAM is
+# 'nanoprint preprocess' output (Uncalled4-aligned).
+^u	Bsub_10mM	/path/to/Bsub_10mM.bam	/path/to/Bsub_0mM.bam
 
-#Density bedgraph Window size
-^w	1000000
-^w	10000
+# Minimum mapping quality (default 0). Use 10 or 20 for a genome: MAPQ 0 means the
+# read fits two or more places equally well. Run preprocess with -q 0 and filter here.
+^filter-mapq	10
 
-#Significance threshold level, 0 is all data (no threshold),  1 is p <= 0.05,  2 is p <= 0.01,  3 is p <= 0.001,  4 is p <= 0.0001.
-#Multiple levels can be specified (one per line). Density files are not produced for level 0.
-^s	2
+# Reads needed at a position, per strand and in both samples, for reactivity (default 10)
+#^min-cov	10
 
-#Relationships between files
-# Treatment and control fields are absolute (or relative) paths to the input file or directory.
-# For FASTQ/BAM: provide the path to the file.
-# For pod5: provide the path to the pod5 directory (searched recursively for .pod5 files).
-# The raw_sample name is derived from the path basename minus extension.
-#^    Sample          Treatment                                        Control
-^r	Hsap_HG002_LCL	/path/to/reads/Hsap_HG002_LCL_Mn04.bam	/path/to/reads/Hsap_HG002_LCL_CTRL.bam
+# Feature sets, in resources/features/: BED6 file, then optionally nt upstream,
+# nt downstream and window step (default 500 500 10).
+#^f	tss.bed	500	500	10
+# What to profile around them (default: basecall_error modification). Also available:
+# dtw_error current_error
+#^f-error	basecall_error modification
 
-# Pod5 example:
-#^r	Hsap_HG002_LCL	/sequencer/output/run_Mn04/pod5_pass	/sequencer/output/run_CTRL/pod5_pass
+# Feature sets for single-molecule tables: one row per read, feature and position, so
+# keep them small. BED6 file, then optionally nt upstream and downstream (default 100 100).
+#^sm	promoters.bed	100	100
+# Per-read values to write (default: current_error). Same choices as ^f-error.
+#^sm-error	current_error
 
-#Relationships whose inputs are ALREADY Uncalled4-aligned (nanoprint preprocess output).
-# Same three fields as ^r. The DAG starts after signal alignment: no basecalling,
-# no mapping, no filtering, no uncalled4 align. Keep the .bai next to each BAM.
-# Do not put these BAMs on an ^r line — they would be re-mapped and lose their DTW tags.
-#^    Sample          Treatment                          Control
-#^u	Hsap_HG002_LCL	/path/to/Mn04_uncalled4.bam	/path/to/CTRL_uncalled4.bam
+# --- Control samples only ----------------------------------------------------
+# Natural modification (methylation called by dorado) needs no setting: it is counted for
+# every control BAM that has MM/ML tags. To restrict it to motifs, give the sequence and
+# the 0-based position of the modified base. One line per motif.
+#^motif	GATC	1
 
-# Temporary intermediate files (deleted after downstream rules complete)
-# Remove these lines to keep all intermediate files
-^t	data/aligned_reads
-# The Uncalled4 DTW TSVs are one row per aligned base per read - by far the
-# largest thing the workflow writes. Marked temporary, each is deleted as soon
-# as perbase_signal_deviation has consumed it.
-^t	data/uncalled4_tsv
-^t	data/bg
-^t	data/bw
-^t	data/windows
-^t	data/annotations
-^t	data/annotations_merged
+# Variants with clair3. Giving a model turns this on. The model must match the basecaller;
+# one with '_with_mv' in its name also needs the BAM's move table (preprocess keeps it).
+#^clair3-model	/path/to/clair3_models/r1041_e82_400bps_sup_v520
+# haploid (bacteria, mtDNA, plasmids) or diploid. Required with ^clair3-model.
+#^ploidy	haploid
+# Full path to run_clair3.sh if clair3 is in its own conda environment.
+#^clair3-bin	/path/to/envs/clair3/bin/run_clair3.sh
 
-#Other settings
-^igv-bam
-^igv-bigwig
-
-# Direct modification calling by sample comparison (phases 2c/3c).
-# Each read is tested base by base against a k-mer signal model built from the
-# relationship's control; the track is the fraction of reads called modified.
-# One line per backend; both may be given.
-#   uncalled4   signal level from the Uncalled4 BAM (any sample with pod5 or ^u)
-#   remora      signal level from pod5 via the Remora API (pip install ont-remora).
-#               Needs raw signal: the ^r pod5 path, or a ^pod5 line for a ^u sample.
+# --- Modification calling -----------------------------------------------------
+# Defaults, and what each setting means and allows: workflow/mod_settings_default.tsv.
+# 'nanoprint config' writes them all here, and to mod_settings.tsv in the output folder.
+# Signal backend: uncalled4 (default) or remora. One line each to run both.
 #^mod-calls	uncalled4
+# What counts as modified (default fpr0.02): fpr<F> is the cutoff that a fraction F of
+# held-out control reads exceed; p<P> is a p-value.
+#^mod-threshold	fpr0.02
+# Observations kept per k-mer in the control's signal model (default 1000).
+#^mod-max-obs	1000
+#^mod-min-kmer-obs	30
+# Fisher window along the read (default 0). 1 combines each base with its neighbours,
+# which helps on weak signal but spreads a call to the bases either side.
+#^mod-fisher-lag	0
+#^mod-mad	15
+
+# remora only: raw signal for every sample, and the k-mer level table
+# (git clone https://github.com/nanoporetech/kmer_models.git)
 #^mod-calls	remora
-# Raw signal for a ^u sample (remora backend): raw_sample name, pod5 file or directory.
-#^pod5	Mn04_uncalled4	/sequencer/output/run_Mn04/pod5_pass
-#^pod5	CTRL_uncalled4	/sequencer/output/run_CTRL/pod5_pass
-# K-mer level table for Remora's signal mapping refinement. REQUIRED with
-# '^mod-calls remora' - CONFIG.sh stops without it, because unrefined Remora levels
-# are too noisy to use. Get it with:
-#   git clone https://github.com/nanoporetech/kmer_models.git
+#^pod5	Bsub_10mM	/path/to/Bsub_10mM_pod5
+#^pod5	Bsub_0mM	/path/to/Bsub_0mM_pod5
 #^remora-levels	/path/to/kmer_models/dna_r10.4.1_e8.2_400bps/9mer_levels_v1.txt
-# Pooled control model: a name, then two or more raw_sample names (controls). Built
-# in addition to each relationship's own (matched) control model, for every
-# relationship whose control is a member. Comparing the two is the sample-to-sample
-# reproducibility of the canonical signal.
-#^mod-pool	G4_0mM_pool	CTRL_rep1_uncalled4	CTRL_rep2_uncalled4	CTRL_js4001_uncalled4
-# Calling threshold, as --config keys (either or both; comma-separated lists allowed):
-#   mod_fpr=0.02    the cutoff this fraction of the held-out control exceeds (the default)
-#   mod_pval=0.02   p-value below this (off by default; the published threshold)
-# Outputs are kept apart by threshold: data/mod_reactivity/<backend>/<genome>/p0.02/...
-# and .../fpr0.02/..., then matched/ or <pool name>/.
-# To compare many settings side by side (filter, model and test options), see
-# workflow/sweeps/mod_sweep.smk and its example table.
-# Other --config keys: mod_mad (15), mod_min_kmer_obs (30), mod_fisher_lag (1),
-# mod_max_obs_per_kmer (20000).
 
-# Per-read, per-nucleotide tables (the single-molecule view). OFF unless asked for:
-# each is one row per aligned base per read, which is fine for model oligos,
-# plasmids and single loci and impractical for a genome. One line per table.
-#   uncalled4   signal of every read at every position, from the Uncalled4 BAM
-#   remora      the same through the Remora API (needs ^remora-levels and pod5)
-#   mod-calls   z, p and the call of every read at every position (needs ^mod-calls)
-# All three carry the read name, so a molecule can be followed across them.
-#^per-read	uncalled4
-#^per-read	remora
-#^per-read	mod-calls
+# One control model pooled over several controls, in addition to each pair's own.
+# Its outputs are named <BAM>_vs_<pool>.
+#^mod-pool	ctrl_pool	Bsub_0mM_rep1	Bsub_0mM_rep2
 
-# Alignment filter: mapped primary alignments at or above a mapping quality
-# (unmapped, secondary and supplementary are always removed). Default 0 = every
-# mapped primary alignment: on model oligos the old MAPQ >= 20 filter removed most
-# permanganate-modified reads. For WHOLE-GENOME data set it to 10 or 20 - there a
-# MAPQ of 0 means the read fits two or more places equally well (repeats).
-# It applies to all samples and reruns everything downstream of the filter.
-#^filter-mapq	20
-
-# Pod5 / signal analysis settings
-# Uncomment and set when using pod5 raw data as input instead of FASTQ/BAM.
-# Place pod5 files in raw_data/{SampleName}/ (directory, not file).
-# Dorado model. Default is a pinned model with CpG 5mC/5hmC calling enabled:
-#   dna_r10.4.1_e8.2_400bps_sup@v5.2.0_5mCG_5hmCG@v2
-# The built-in 5mCG_5hmCG is what makes dorado emit MM/ML modification tags;
-# without it no methylation analysis is possible and basecalling must be redone.
-# Note the UNDERSCORE: a modification after a comma only works with the shorthand
-# ('sup,5mCG_5hmCG'), not with a full model name. This exact name does NOT
-# auto-select chemistry from pod5 metadata — use 'sup,5mCG_5hmCG' for
-# auto-selection, or 'sup' for no modification calling.
-#^dorado-model	dna_r10.4.1_e8.2_400bps_sup@v5.2.0_5mCG_5hmCG@v2
+# Genome window held in memory by the signal scripts (default 10000). Lower it for very
+# deep data; it does not change results.
+#^signal-window	10000

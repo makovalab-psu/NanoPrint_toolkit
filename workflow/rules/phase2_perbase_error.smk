@@ -1,45 +1,36 @@
-# Phase 2: Per-Base Error Quantification
-# Rules for calculating per-base error rates by strand and correlation
+# Phase 2: Basecall error
+# Mean of 10^(-Q/10) over the reads at each position, per strand. This is the
+# basecaller's own quality score, not a count of mismatches.
 
 
-def find_perbase_bam(wildcards):
-    """Use the Uncalled4 BAM when there is one; the filtered BAM otherwise.
-
-    Three cases, in the order they are tested:
-      ^u sample   the supplied Uncalled4 BAM, read where it lies
-      pod5 sample the Uncalled4 BAM that uncalled4_align produces
-      otherwise   data/filtered_alignments, with no signal data in play
-    """
-    if has_signal(wildcards.raw_sample):
-        return uncalled4_bam(wildcards)
-    return f"data/filtered_alignments/{wildcards.genome}/{wildcards.raw_sample}.bam"
+def basecall_error_targets():
+    return [f"results/{RAW_GENOME[rs]}/error/basecall_error/{rs}_{strand}.txt.gz"
+            for rs in RAW_SAMPLES for strand in STRANDS]
 
 
 rule perbase_error:
-    """Calculate per-base error rates from filtered alignments or Uncalled4 BAM."""
+    """Per-base error probability of one sample strand."""
     input:
-        bam=find_perbase_bam,
+        bam=sample_bam_input,
         genome="resources/genomes/{genome}.fa"
     output:
-        error="data/perbase_error/{genome}/{raw_sample}_{strand}.txt.gz"
+        error="results/{genome}/error/basecall_error/{raw_sample}_{strand}.txt.gz"
     params:
-        strand_flag=lambda wildcards: "--for" if wildcards.strand == "for" else "--rev"
+        # Holds a strand-filtered BAM; the script deletes it on exit.
+        tmp="data/tmp/perbase_error/{genome}/{raw_sample}_{strand}"
+    resources:
+        mem_mb=1500
     log:
         "logs/perbase_error/{genome}/{raw_sample}_{strand}.log"
     benchmark:
         "benchmarks/phase2/perbase_error/{genome}/{raw_sample}_{strand}.tsv"
-    wildcard_constraints:
-        strand="for|rev"
     shell:
         """
         workflow/scripts/perbase_error.sh \
-            {params.strand_flag} \
-            -i {input.bam} \
+            --{wildcards.strand} \
+            -i {input.bam:q} \
             -g {input.genome} \
             -o {output.error} \
+            -T {params.tmp} \
             2>&1 | tee {log}
         """
-
-
-# Note: split_perbase_by_chr rules are generated per-genome in genome_specific_rules.smk
-# Note: correlation rule moved to phase7_summary_tables_plots.smk

@@ -24,7 +24,7 @@ The threshold for calling a base modified is set one of two ways:
               all positions and both strands.
 
 Output format (tab-delimited, gzipped; columns 1-5 match perbase_error, so
-Calculate_reactivity.sh and the phase 4 scripts can read it):
+reactivity.py reads it like the other error files):
     1. Chromosome
     2. Position (1-based)
     3. Nucleotide
@@ -49,12 +49,13 @@ so it is meant for model oligos, plasmids and single loci. With --per-read, -o m
 omitted.
 
 --read-summary writes one row per read instead - small enough for a genome:
-    read_id  chr  strand  start  end  qs  n_scored  n_called  n_T  n_T_called  mean_absz
+    read_id  chr  strand  start  end  qs  n_scored  n_called
+    n_A  n_A_called  n_C  n_C_called  n_G  n_G_called  n_T  n_T_called  mean_absz
 (start/end: 1-based span of the scored positions; qs: the read's 'qs' tag, NA if
-none; n_T: scored positions whose base on this strand is T - an A in the forward
-reference on 'rev'). For asking whether modifications are concentrated in some
-molecules rather than spread evenly (js4037: permanganate reaching some cells and
-not others). Reads with no scored position are left out. With --read-summary, -o
+none; n_A ... n_T: scored positions by base on this strand, so a T on 'rev' is an A in
+the forward reference). For asking whether modifications are concentrated in some
+molecules rather than spread evenly (js4037: a reagent reaching some cells and not
+others). Reads with no scored position are left out. With --read-summary, -o
 may be omitted.
 
 Usage:
@@ -82,10 +83,12 @@ import argparse
 
 import numpy as np
 
-from mod_calling_common import (add_backend_args, open_source, load_model, z_scores,
-                                two_sided_p, z_threshold, fisher_window,
+from mod_calling_common import (add_backend_args, add_calling_args, check_calling_args,
+                                calling_meta, calling_statistic, calling_cutoff,
+                                check_model, call_read, open_source, load_model,
+                                revcomp_codes,
                                 PositionAccumulator, open_out, hist_add, write_hist,
-                                cutoff_from_hists, HIST_BINS, SMALLEST_P)
+                                HIST_BINS)
 
 
 def parse_args():
@@ -98,27 +101,8 @@ def parse_args():
     p.add_argument("-s", "--strand", required=True, choices=["for", "rev"],
                    help="Strand to process")
     p.add_argument("-o", "--output", help="Output file (.txt.gz)")
-    p.add_argument("--pval", type=float,
-                   help="A base is modified below this p-value (default: 0.02, as "
-                        "Rembo, unless --fpr is given)")
-    p.add_argument("--fpr", type=float,
-                   help="Instead of --pval: call at the cutoff this fraction of the "
-                        "held-out control exceeds. Needs --null-hist.")
-    p.add_argument("--null-hist", nargs="+",
-                   help="Histograms from --hist-out on the held-out control (same "
-                        "model, same --fisher-lag); all are pooled")
+    add_calling_args(p)
     p.add_argument("--hist-out", help="Write the calling statistic's histogram here")
-    p.add_argument("--scale", default="sd", choices=["sd", "mad"],
-                   help="What z is measured against: the k-mer mean and SD (default, "
-                        "as Rembo/Tombo), or its median and 1.4826 x MAD, which a "
-                        "heavy-tailed level distribution does not inflate")
-    p.add_argument("--min-kmer-obs", type=int, default=30,
-                   help="Do not score k-mers the model saw fewer times than this "
-                        "(default: 30)")
-    p.add_argument("--fisher-lag", type=int, default=0,
-                   help="Combine each p-value with its +/- N neighbours along the read "
-                        "by Fisher's method before calling (default: 0 = off; Tombo's "
-                        "default is 1)")
     p.add_argument("--per-read", help="Write the per-read table here (.tsv.gz)")
     p.add_argument("--read-summary",
                    help="Write one row per read (counts of scored and called "
@@ -129,42 +113,21 @@ def parse_args():
     p.add_argument("-c", "--min-cov", type=int, default=1,
                    help="Minimum coverage to emit a position (default: 1)")
     args = p.parse_args()
-    if args.pval is not None and args.fpr is not None:
-        p.error("--pval and --fpr are alternatives; give one")
-    if args.fpr is not None and not args.null_hist:
-        p.error("--fpr needs --null-hist (histograms of the held-out control)")
-    if args.null_hist and args.fpr is None:
-        p.error("--null-hist is only used with --fpr")
+    check_calling_args(p, args)
     if not (args.output or args.hist_out or args.per_read or args.read_summary
             or args.bam_out):
         p.error("nothing to write: give -o, --hist-out, --per-read, --read-summary "
                 "and/or --bam-out")
     if args.bam_out and args.backend != "uncalled4":
         p.error("--bam-out needs --backend uncalled4 (the read's own BAM record)")
-    if args.fpr is None and args.pval is None:
-        args.pval = 0.02
     return args
 
 
 def main():
     args = parse_args()
 
-    # The statistic a call is made on: |z|, or -log10 p once p-values have been
-    # combined along the read. Both grow with evidence, so a call is stat > cutoff.
-    statistic = "neglog10p" if args.fisher_lag else "absz"
-    hist_meta = {"statistic": statistic, "scale": args.scale,
-                 "fisher_lag": args.fisher_lag,
-                 "model": args.model}
-    if args.fpr is not None:
-        cutoff, n_null = cutoff_from_hists(args.null_hist, args.fpr, hist_meta)
-        how = (f"false-positive rate {args.fpr} of {n_null} held-out control "
-               f"observations")
-    elif args.fisher_lag:
-        cutoff = -math.log10(args.pval)
-        how = f"p < {args.pval}"
-    else:
-        cutoff = z_threshold(args.pval)
-        how = f"p < {args.pval}"
+    statistic = calling_statistic(args.fisher_lag)
+    cutoff, how = calling_cutoff(args)
 
     print("=== Per-base Modification Calls ===")
     print(f"Backend:   {args.backend}")
@@ -186,20 +149,11 @@ def main():
         if path:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
-    meta, m_kmer, m_n, m_mean, m_sd = load_model(args.model, scale=args.scale)
+    model = load_model(args.model, scale=args.scale)
+    m_kmer = model[1]
     source = open_source(args, strand=args.strand, need_clean=False)
+    check_model(model, source, args)
 
-    # Levels from the two backends differ in units and in which base of the k-mer
-    # they belong to; a model from the other backend would score without complaint
-    # and mean nothing.
-    context = f"{source.context[0]},{source.context[1]}"
-    for key, have in (("backend", args.backend), ("kmer_len", str(source.kmer_len)),
-                      ("kmer_context", context), ("levels", args.levels or "none")):
-        if meta.get(key) != have:
-            sys.exit(f"Error: model {args.model} was built with {key}={meta.get(key)}, "
-                     f"but this run has {key}={have}.")
-
-    need_p = bool(args.fisher_lag or args.per_read)
     strand_char = "-" if args.strand == "rev" else "+"
     written = 0
     n_obs = n_scored = n_called = n_in_model = 0
@@ -232,9 +186,8 @@ def main():
     read_summary = open_out(args.read_summary) if args.read_summary else None
     if read_summary:
         read_summary.write("read_id\tchr\tstrand\tstart\tend\tqs\tn_scored\tn_called"
-                           "\tn_T\tn_T_called\tmean_absz\n")
-    # Reference positions are forward-strand bases; a T read on 'rev' sits on an A.
-    t_code = 0 if args.strand == "rev" else 3
+                           + "".join(f"\tn_{b}\tn_{b}_called" for b in "ACGT")
+                           + "\tmean_absz\n")
 
     bam_out = None
     bam_counts = {"written": 0, "annotated": 0, "no calls": 0, "hard-clipped": 0,
@@ -251,22 +204,11 @@ def main():
         # K-mers the model lists at all, whatever their count - tells "the model does
         # not cover this sequence" apart from "it covers it too thinly" below.
         n_in_model += int(np.isin(read.kmer, m_kmer).sum())
-        z = z_scores(read.kmer, read.level, m_kmer, m_n, m_mean, m_sd,
-                     args.min_kmer_obs)
-        ok = ~np.isnan(z)
-        pos, z, level = read.pos[ok], z[ok], read.level[ok]
-        if need_p:
-            p = two_sided_p(z)
-        if args.fisher_lag:
-            p = fisher_window(pos, p, args.fisher_lag)
-            stat = -np.log10(np.maximum(p, SMALLEST_P))
-        else:
-            # |z| past its threshold is the same test as p below its threshold,
-            # without evaluating erfc for every observation.
-            stat = np.abs(z)
-        called = stat > cutoff
+        call = call_read(read, model, args.min_kmer_obs, args.fisher_lag, cutoff,
+                         need_p=bool(args.per_read))
+        pos, level, z, p, called = call.pos, call.level, call.z, call.p, call.called
         if args.hist_out:
-            hist_add(hist, stat)
+            hist_add(hist, call.stat)
         n_scored += pos.size
         n_called += int(called.sum())
         acc.set_ref(read.ref)
@@ -292,13 +234,17 @@ def main():
                 bam_counts["no calls"] += 1
         if read_summary and pos.size:
             _, codes = source.refs.get(read.ref)
-            is_t = codes[np.clip(pos, 0, codes.size - 1)] == t_code
+            base = codes[np.clip(pos, 0, codes.size - 1)]
+            if args.strand == "rev":            # the reference base is the forward one
+                base = revcomp_codes(base)[::-1]
+            scored_by_base = np.bincount(base, minlength=5)
+            called_by_base = np.bincount(base[called], minlength=5)
             qs = "NA" if math.isnan(read.qs) else f"{read.qs:.2f}"
             read_summary.write(
                 f"{read.read_id}\t{read.ref}\t{strand_char}\t{int(pos.min()) + 1}"
                 f"\t{int(pos.max()) + 1}\t{qs}\t{pos.size}\t{int(called.sum())}"
-                f"\t{int(is_t.sum())}\t{int(called[is_t].sum())}"
-                f"\t{float(np.abs(z).mean()):.4f}\n")
+                + "".join(f"\t{scored_by_base[b]}\t{called_by_base[b]}" for b in range(4))
+                + f"\t{float(np.abs(z).mean()):.4f}\n")
     acc.close()
     if per_read:
         per_read.close()
@@ -309,7 +255,7 @@ def main():
     if out:
         out.close()
     if args.hist_out:
-        write_hist(args.hist_out, hist, hist_meta)
+        write_hist(args.hist_out, hist, calling_meta(args))
 
     source.report()
     source.close()

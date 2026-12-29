@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 mod_calling_common.py - shared core for direct modification calling by sample
-comparison (phases 2c/3c). Imported by kmer_signal_model.py and perbase_mod_calls.py.
+comparison (phases 2c/3c). Imported by kmer_observations.py, kmer_signal_model.py
+and perbase_mod_calls.py.
 
 The method is Rembo's (P2-seq preprint, Methods "Rembo pipeline"), with the test
 itself taken from Tombo's model_sample_compare
@@ -38,7 +39,9 @@ uncalled4 uses (pore_model.hpp str_to_kmer), verified at start-up.
 import sys
 import zlib
 import gzip
+import json
 import math
+import struct
 from statistics import NormalDist
 
 import numpy as np
@@ -613,89 +616,171 @@ def _group_bounds(sorted_keys):
     return starts, counts
 
 
-def _group_median(sorted_vals, starts, counts):
-    lo = starts + (counts - 1) // 2
-    hi = starts + counts // 2
-    return 0.5 * (sorted_vals[lo] + sorted_vals[hi])
+# One stored observation: k-mer within its group, sample slot, level.
+OBS_DTYPE = np.dtype([("kmer", "<u2"), ("slot", "<u4"), ("level", "<f4")])
+OBS_GROUPS = 256            # k-mers are written in 256 groups (1,024 9-mers each)
+OBS_MAGIC = b"NPKMOBS1"
 
 
-class KmerModelBuilder:
-    """Accumulates (k-mer, level) observations and reduces them to n / mean / SD.
+class KmerObservationWriter:
+    """Streams (k-mer, level) observations to one file on disk, grouped by k-mer.
 
-    max_obs caps what is held per k-mer with an exact uniform sample: every
-    observation gets a random priority and the max_obs smallest per k-mer survive
-    each compaction. That bounds memory on deep or genome-scale data without
-    favouring the reads that happen to come first in a coordinate-sorted BAM.
+    One file per k-mer would be the obvious layout, but there are 262,144 9-mers, which
+    is past the open-file limit and hard on a cluster's file count quota. Instead each
+    write appends its observations sorted by k-mer group, and an index at the end of
+    the file says where every group's pieces are.
+
+    max_obs keeps a uniform random sample per k-mer (reservoir sampling). The first
+    max_obs observations take slots 0, 1, 2, ...; the i-th after that takes a random
+    slot with probability max_obs / i and is dropped otherwise. The file is only
+    appended to, so a slot can be written several times and the LAST one counts. Only
+    a count per k-mer has to stay in memory.
     """
 
-    COMPACT_AT = 20_000_000
+    BATCH = 200_000             # observations sampled at once
+    WRITE_AT = 1_000_000        # observations buffered before a write
 
-    def __init__(self, max_obs=0, seed=1):
+    def __init__(self, path, kmer_len, max_obs=1000, seed=1):
         self.max_obs = max_obs
         self.rng = np.random.default_rng(seed)
-        self.parts = []
-        self.buffered = 0
-        self.seen = 0
-        self.compact_at = self.COMPACT_AT
+        self.group_size = -(-4 ** kmer_len // OBS_GROUPS)
+        if self.group_size > 2 ** 16:
+            raise ValueError(f"k-mer length {kmer_len} is too long for the file format.")
+        self.count = np.zeros(4 ** kmer_len, dtype=np.int64)    # seen, per k-mer
+        self.batch, self.n_batch = [], 0
+        self.pending, self.n_pending = [], 0
+        self.index = []             # per write: record offset of each group, plus the end
+        self.written = 0
+        self.out = open(path, "wb")
+
+    @property
+    def seen(self):
+        return int(self.count.sum()) + self.n_batch
+
+    @property
+    def n_kmers(self):
+        return int((self.count > 0).sum())
 
     def add(self, kmer, level):
         if kmer.size == 0:
             return
-        prio = self.rng.random(kmer.size) if self.max_obs else None
-        self.parts.append((kmer, level, prio))
-        self.buffered += kmer.size
-        self.seen += kmer.size
-        if self.max_obs and self.buffered >= self.compact_at:
-            self._compact()
-            # Wait for the buffer to double before the next compaction. When the cap
-            # rarely binds (a genome at low depth: 262,144 9-mers x max_obs is more
-            # than was seen) compaction keeps nearly everything, and a fixed trigger
-            # then re-sorted the whole buffer after every read (js4037: a pooled
-            # model at ~22 M observations ran for hours).
-            self.compact_at = max(self.COMPACT_AT, 2 * self.buffered)
+        self.batch.append((kmer, level))
+        self.n_batch += kmer.size
+        if self.n_batch >= self.BATCH:
+            self._sample()
 
-    def _concat(self):
-        kmer = np.concatenate([p[0] for p in self.parts])
-        level = np.concatenate([p[1] for p in self.parts])
-        prio = np.concatenate([p[2] for p in self.parts]) if self.max_obs else None
-        return kmer, level, prio
-
-    def _compact(self):
-        kmer, level, prio = self._concat()
-        order = np.lexsort((prio, kmer))
-        kmer, level, prio = kmer[order], level[order], prio[order]
-        starts, counts = _group_bounds(kmer)
-        rank = np.arange(kmer.size) - np.repeat(starts, counts)
-        keep = rank < self.max_obs
-        self.parts = [(kmer[keep], level[keep], prio[keep])]
-        self.buffered = int(keep.sum())
-
-    def finalize(self, mad_k):
-        """-> dict of arrays: kmer, n, n_outlier, mean, sd, median, mad (sorted by kmer)."""
-        if not self.parts:
-            return {key: np.empty(0) for key in
-                    ("kmer", "n", "n_outlier", "mean", "sd", "median", "mad")}
-        if self.max_obs:
-            self._compact()
-        kmer, level, _ = self._concat()
-        order = np.lexsort((level, kmer))
+    def _sample(self):
+        """Give each buffered observation its slot, or drop it."""
+        if not self.batch:
+            return
+        kmer = np.concatenate([b[0] for b in self.batch])
+        level = np.concatenate([b[1] for b in self.batch])
+        self.batch, self.n_batch = [], 0
+        order = np.argsort(kmer, kind="stable")         # stable: keeps arrival order
         kmer, level = kmer[order], level[order]
         starts, counts = _group_bounds(kmer)
-        median = _group_median(level, starts, counts)
+        present = kmer[starts]
+        # How many observations of the same k-mer came before each one.
+        before = np.repeat(self.count[present] - starts, counts) + np.arange(kmer.size)
+        self.count[present] += counts
+        slot = before
+        if self.max_obs:
+            drawn = (self.rng.random(kmer.size) * (before + 1)).astype(np.int64)
+            slot = np.where(before < self.max_obs, before, drawn)
+            keep = slot < self.max_obs
+            kmer, slot, level = kmer[keep], slot[keep], level[keep]
+        self.pending.append((kmer, slot, level))
+        self.n_pending += kmer.size
+        if self.n_pending >= self.WRITE_AT:
+            self._write()
 
-        absdev = np.abs(level - np.repeat(median, counts))
-        mad = _group_median(absdev[np.lexsort((absdev, kmer))], starts, counts)
-        keep = absdev <= mad_k * np.repeat(mad, counts)
+    def _write(self):
+        if not self.n_pending:
+            return
+        kmer, slot, level = (np.concatenate([p[i] for p in self.pending]) for i in range(3))
+        self.pending, self.n_pending = [], 0
+        group = kmer // self.group_size
+        order = np.argsort(group, kind="stable")
+        records = np.empty(kmer.size, dtype=OBS_DTYPE)
+        records["kmer"] = (kmer % self.group_size)[order]
+        records["slot"] = slot[order]
+        records["level"] = level[order]
+        records.tofile(self.out)
+        self.index.append(self.written
+                          + np.searchsorted(group[order], np.arange(OBS_GROUPS + 1)))
+        self.written += kmer.size
 
-        n_all = counts
-        kmer_k, level_k = kmer[keep], level[keep]
-        starts_k, n = _group_bounds(kmer_k)        # every k-mer keeps its median
-        mean = np.add.reduceat(level_k, starts_k) / n
-        ss = np.add.reduceat((level_k - np.repeat(mean, n)) ** 2, starts_k)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            sd = np.sqrt(ss / (n - 1))
-        return {"kmer": kmer_k[starts_k], "n": n, "n_outlier": n_all - n,
-                "mean": mean, "sd": sd, "median": median, "mad": mad}
+    def close(self, meta):
+        """Write what is left, then the index and metadata."""
+        self._sample()
+        self._write()
+        index = np.array(self.index, dtype="<i8").reshape(-1, OBS_GROUPS + 1)
+        header = json.dumps({"meta": meta, "writes": len(index),
+                             "group_size": self.group_size}).encode()
+        index.tofile(self.out)
+        self.out.write(header + struct.pack("<Q", len(header)) + OBS_MAGIC)
+        self.out.close()
+
+
+def _read_observation_index(fh, path):
+    fh.seek(0, 2)
+    size = fh.tell()
+    tail = len(OBS_MAGIC) + 8
+    if size >= tail:
+        fh.seek(size - tail)
+        length, magic = struct.unpack("<Q", fh.read(8))[0], fh.read()
+        if magic == OBS_MAGIC:
+            fh.seek(size - tail - length)
+            header = json.loads(fh.read(length))
+            shape = (header["writes"], OBS_GROUPS + 1)
+            fh.seek(size - tail - length - 8 * shape[0] * shape[1])
+            index = np.fromfile(fh, dtype="<i8", count=shape[0] * shape[1]).reshape(shape)
+            return header, index
+    sys.exit(f"Error: {path} is not a complete k-mer observation file. The step that "
+             f"writes it (kmer_observations.py) did not finish.")
+
+
+def _summarise_kmer(level, mad_k):
+    """n, n_outlier, mean, sd, median, mad of one k-mer's levels."""
+    median = np.median(level)
+    absdev = np.abs(level - median)
+    mad = np.median(absdev)
+    kept = level[absdev <= mad_k * mad]
+    sd = kept.std(ddof=1) if kept.size > 1 else np.nan
+    return kept.size, level.size - kept.size, kept.mean(), sd, median, mad
+
+
+def summarise_observations(path, mad_k):
+    """-> (metadata, model table sorted by k-mer), from a KmerObservationWriter file.
+    Holds one group of k-mers at a time and summarises them one by one."""
+    rows = []
+    with open(path, "rb") as fh:
+        header, index = _read_observation_index(fh, path)
+        for group in range(OBS_GROUPS):
+            pieces = []
+            for start, end in index[:, group:group + 2]:
+                if end > start:
+                    fh.seek(int(start) * OBS_DTYPE.itemsize)
+                    pieces.append(np.fromfile(fh, dtype=OBS_DTYPE, count=int(end - start)))
+            if not pieces:
+                continue
+            records = np.concatenate(pieces)
+            del pieces
+            # Pieces are in the order they were written, so after a stable sort the
+            # last record of each (k-mer, slot) run is the one that counts.
+            key = (records["kmer"].astype(np.int64) << 32) | records["slot"]
+            order = np.argsort(key, kind="stable")
+            key = key[order]
+            last = np.append(key[1:] != key[:-1], True)
+            kmer = key[last] >> 32
+            level = records["level"][order[last]].astype(np.float64)
+            starts, counts = _group_bounds(kmer)
+            for start, count in zip(starts, counts):
+                rows.append((group * header["group_size"] + kmer[start],)
+                            + _summarise_kmer(level[start:start + count], mad_k))
+    columns = ("kmer", "n", "n_outlier", "mean", "sd", "median", "mad")
+    values = zip(*rows) if rows else [[]] * len(columns)
+    return header["meta"], {name: np.array(v) for name, v in zip(columns, values)}
 
 
 MODEL_COLUMNS = ("kmer", "n", "n_outlier", "mean", "sd", "median", "mad")
@@ -815,6 +900,99 @@ def fisher_window(pos, p, lag):
 # ---------------------------------------------------------------------------
 # Per-position accumulation
 # ---------------------------------------------------------------------------
+
+def add_calling_args(p):
+    """Options that decide which observations are called modified."""
+    p.add_argument("--pval", type=float,
+                   help="Call a base modified below this two-sided p-value (default: "
+                        "0.02, as Rembo, unless --fpr is given)")
+    p.add_argument("--fpr", type=float,
+                   help="Call instead at the cutoff this fraction of the model's "
+                        "held-out control observations exceeds. Needs --null-hist.")
+    p.add_argument("--null-hist", nargs="+",
+                   help="--hist-out files of the model's held-out control reads, scored "
+                        "with the same model and options (required by --fpr)")
+    p.add_argument("--scale", default="sd", choices=["sd", "mad"],
+                   help="Centre and spread of the test: the k-mer mean and SD (default), "
+                        "or the median and 1.4826 x MAD, which outliers left in the "
+                        "model do not widen")
+    p.add_argument("--min-kmer-obs", type=int, default=30,
+                   help="Skip k-mers the model saw fewer times than this (default: 30)")
+    p.add_argument("--fisher-lag", type=int, default=0,
+                   help="Combine p-values over +/- this many positions along the read "
+                        "with Fisher's method (default: 0 = off; Tombo's DNA default "
+                        "is 1)")
+
+
+def calling_statistic(fisher_lag):
+    """The statistic a call is made on: |z|, or -log10 p once p-values have been
+    combined along the read. Both grow with evidence, so a call is stat > cutoff."""
+    return "neglog10p" if fisher_lag else "absz"
+
+
+def check_calling_args(parser, args):
+    if args.pval is not None and args.fpr is not None:
+        parser.error("--pval and --fpr are alternatives; give one")
+    if args.fpr is not None and not args.null_hist:
+        parser.error("--fpr needs --null-hist (histograms of the held-out control)")
+    if args.null_hist and args.fpr is None:
+        parser.error("--null-hist is only used with --fpr")
+
+
+def calling_meta(args):
+    """What a null histogram must have been made with to set this run's cutoff."""
+    return {"statistic": calling_statistic(args.fisher_lag), "scale": args.scale,
+            "fisher_lag": args.fisher_lag, "model": args.model}
+
+
+def check_model(model, source, args):
+    """Refuse a model whose levels are not comparable with this source's. Levels of the
+    two backends differ in units and in which base of the k-mer they belong to; the
+    wrong model would score without complaint and mean nothing."""
+    context = f"{source.context[0]},{source.context[1]}"
+    for key, have in (("backend", args.backend), ("kmer_len", str(source.kmer_len)),
+                      ("kmer_context", context), ("levels", args.levels or "none")):
+        if model[0].get(key) != have:
+            sys.exit(f"Error: model {args.model} was built with {key}={model[0].get(key)}, "
+                     f"but this run has {key}={have}.")
+
+
+def calling_cutoff(args):
+    """-> (cutoff on the statistic, description), from add_calling_args options."""
+    if args.fpr is not None:
+        cutoff, n_null = cutoff_from_hists(args.null_hist, args.fpr, calling_meta(args))
+        return cutoff, f"false-positive rate {args.fpr} of {n_null} held-out control observations"
+    pval = 0.02 if args.pval is None else args.pval
+    cutoff = -math.log10(pval) if args.fisher_lag else z_threshold(pval)
+    return cutoff, f"p < {pval}"
+
+
+class ReadCall:
+    """One read scored against a model, at the positions the model could score.
+    p is None unless it was needed; stat is what was compared with the cutoff."""
+    __slots__ = ("pos", "level", "z", "p", "stat", "called")
+
+    def __init__(self, pos, level, z, p, stat, called):
+        self.pos, self.level, self.z = pos, level, z
+        self.p, self.stat, self.called = p, stat, called
+
+
+def call_read(read, model, min_kmer_obs, fisher_lag, cutoff, need_p=False):
+    """Score one ReadLevels against load_model()'s result."""
+    _, m_kmer, m_n, m_mean, m_sd = model
+    z = z_scores(read.kmer, read.level, m_kmer, m_n, m_mean, m_sd, min_kmer_obs)
+    ok = ~np.isnan(z)
+    pos, z, level = read.pos[ok], z[ok], read.level[ok]
+    p = two_sided_p(z) if need_p or fisher_lag else None
+    if fisher_lag:
+        p = fisher_window(pos, p, fisher_lag)
+        stat = -np.log10(np.maximum(p, SMALLEST_P))
+    else:
+        # |z| past its threshold is the same test as p below its threshold, without
+        # evaluating erfc for every observation.
+        stat = np.abs(z)
+    return ReadCall(pos, level, z, p, stat, stat > cutoff)
+
 
 class PositionAccumulator:
     """Streams per-read calls into per-position totals for a coordinate-sorted BAM.

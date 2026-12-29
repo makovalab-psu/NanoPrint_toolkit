@@ -5,7 +5,7 @@ read_summary_table.py - Are modifications concentrated in some reads?
 Compares the per-read call rates of a treated sample with those of its held-out
 control, from perbase_mod_calls.py --read-summary files. A per-position table
 cannot tell "every molecule modified at 3%" from "10% of molecules at 30%"; this
-can. js4037: permanganate is expected to reach some cells (damaged envelopes) and
+can. js4037: a reagent may reach some cells (damaged envelopes) and
 not others, so treated reads should carry a tail of high call rates that the
 control does not.
 
@@ -38,13 +38,11 @@ summary (TSV) - one row per manifest row:
     frac_reactive_t       treated reads above the control's tail cutoff
     excess_reactive       frac_reactive_t - (1 - tail)
     calls_in_reactive_t   share of all treated calls that sit in reactive reads
-    rate_T_reactive, rate_nonT_reactive
-    rate_T_rest, rate_nonT_rest
-    rate_T_c, rate_nonT_c
-                          pooled call rate at T and non-T positions, in the
-                          treated reactive reads, the other treated reads, and the
-                          control. Permanganate oxidises T: a real tail should be
-                          T-biased; a tail with T ~ non-T is damage or junk.
+    rate_{A,C,G,T}_reactive, rate_{A,C,G,T}_rest, rate_{A,C,G,T}_c
+                          pooled call rate by base, in the treated reactive reads,
+                          the other treated reads, and the control. A real tail
+                          should have the reagent's base preference; one that is
+                          the same at every base is damage or junk.
 
 hist (TSV, long) - the per-read rate distributions, for plotting:
     the manifest's columns except the file paths, sample (treated|control),
@@ -83,11 +81,12 @@ def parse_args():
 
 def load_reads(path, min_scored):
     """Columns of a --read-summary file as arrays, reads below min_scored dropped."""
-    cols = {k: [] for k in ("qs", "n_scored", "n_called", "n_T", "n_T_called")}
+    counts = ["n_scored", "n_called"] + [f"n_{b}{end}" for b in "ACGT" for end in ("", "_called")]
+    cols = {k: [] for k in ["qs"] + counts}
     with gzip.open(path, "rt") if path.endswith(".gz") else open(path) as fh:
         for row in csv.DictReader(fh, delimiter="\t"):
             cols["qs"].append(np.nan if row["qs"] == "NA" else float(row["qs"]))
-            for k in ("n_scored", "n_called", "n_T", "n_T_called"):
+            for k in counts:
                 cols[k].append(int(row[k]))
     out = {k: np.asarray(v, dtype=np.float64) for k, v in cols.items()}
     keep = out["n_scored"] >= min_scored
@@ -121,13 +120,13 @@ def rate_stats(r):
                 dispersion=f"{rate.var() / binom_var:.3f}" if binom_var > 0 else "NA")
 
 
-def t_rates(r, mask):
-    """Pooled call rate at T and at non-T positions over the reads in mask."""
-    n_t, c_t = r["n_T"][mask].sum(), r["n_T_called"][mask].sum()
-    n_o = r["n_scored"][mask].sum() - n_t
-    c_o = r["n_called"][mask].sum() - c_t
-    fmt = lambda c, n: f"{c / n:.5f}" if n > 0 else "NA"
-    return fmt(c_t, n_t), fmt(c_o, n_o)
+def base_rates(r, mask, suffix):
+    """Pooled call rate at each base over the reads in mask, as summary columns."""
+    out = {}
+    for b in "ACGT":
+        n, called = r[f"n_{b}"][mask].sum(), r[f"n_{b}_called"][mask].sum()
+        out[f"rate_{b}_{suffix}"] = f"{called / n:.5f}" if n > 0 else "NA"
+    return out
 
 
 def main():
@@ -146,8 +145,7 @@ def main():
                  "dispersion"]
     summary_cols = (keys + [f"{c}_t" for c in stat_cols] + [f"{c}_c" for c in stat_cols]
                     + ["frac_reactive_t", "excess_reactive", "calls_in_reactive_t",
-                       "rate_T_reactive", "rate_nonT_reactive", "rate_T_rest",
-                       "rate_nonT_rest", "rate_T_c", "rate_nonT_c"])
+                       *(f"rate_{b}_{g}" for g in ("reactive", "rest", "c") for b in "ACGT")])
     edges_hist = np.arange(0, 1 + args.bin_width, args.bin_width)
 
     print("=== Per-read Call Rates ===")
@@ -186,9 +184,9 @@ def main():
                            excess_reactive=f"{frac - (1 - args.tail):.5f}",
                            calls_in_reactive_t=(f"{t['n_called'][reactive].sum() / total:.5f}"
                                                 if total else "NA"))
-                row["rate_T_reactive"], row["rate_nonT_reactive"] = t_rates(t, reactive)
-                row["rate_T_rest"], row["rate_nonT_rest"] = t_rates(t, ~reactive)
-            row["rate_T_c"], row["rate_nonT_c"] = t_rates(c, np.ones(c["rate"].size, bool))
+                row.update(base_rates(t, reactive, "reactive"))
+                row.update(base_rates(t, ~reactive, "rest"))
+            row.update(base_rates(c, np.ones(c["rate"].size, bool), "c"))
             out_s.write("\t".join(str(row.get(k, "NA")) for k in summary_cols) + "\n")
 
             for sample, r in (("treated", t), ("control", c)):

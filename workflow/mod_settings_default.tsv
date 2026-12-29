@@ -1,0 +1,74 @@
+# NanoPrint modification-calling settings: the defaults.
+#
+# To change them for a run, copy this file, edit the values and give the copy to
+#   nanoprint config ... --mod-settings my_settings.tsv
+# A file may list only the settings it changes; the rest keep these values. Every output
+# folder gets a mod_settings.tsv with the values that run used, which can be reused the
+# same way. Lines starting with '#' are ignored; key and value are separated by a tab
+# (or a comma). The keys are the column names of the parameter sweep's table, so a
+# sweep set can be copied in directly ('set' and 'backend' are ignored).
+#
+# How a base is called modified: a k-mer signal model is built from half of the
+# control's reads (mean and spread of the current of every 9-mer). Each read of a sample
+# is then scored base by base, z = (level - k-mer mean) / k-mer spread, and a base is
+# called modified when its z (or the p-value from it) passes the threshold. The control
+# is scored on the half of its reads that did not build the model.
+#
+# ---------------------------------------------------------------------------------------
+# mapq          Minimum mapping quality of the reads used for everything, not just
+#               modification calling.
+#               Options: a whole number. 0 keeps every mapped primary read; 10 or 20
+#               removes reads that fit two or more places, such as repeats and rRNA
+#               operons.
+#
+# threshold     What counts as modified.
+#               Options: fpr<F>  the cutoff that a fraction F of the control's held-out
+#                                reads exceed, e.g. fpr0.02: the control then has about
+#                                2% of bases called modified, whatever the data look like.
+#                        p<P>    a two-sided Gaussian p-value below P, e.g. p0.02. On
+#                                real data p0.02 called 3.5-4.6% of control bases (js4031),
+#                                because signal has heavier tails than a Gaussian.
+#
+# fisher_lag    Fisher's method along the read: combine each base's p-value with those of
+#               the bases this far either side before calling.
+#               Options: 0 (each base on its own), or 1, 2, ... More gives more power on
+#               weak signal, but spreads one modified base's call to its neighbours.
+#
+# mad           Outlier filter when building the model: observations more than this many
+#               median absolute deviations from the k-mer's median are left out.
+#               Options: a number. 15 (Rembo's value) removes only gross outliers; 3-5
+#               removes much more and narrows the spread, which calls more bases.
+#
+# max_obs       Observations kept per k-mer in the model, a uniform random sample of all
+#               of them. Sets the size of the model's intermediate file, not its memory.
+#               Options: a whole number; 0 keeps all. 1000 gives each k-mer's mean to about
+#               3% of its spread.
+#
+# min_kmer_obs  A k-mer the model saw fewer times than this is not scored, so its bases
+#               get no call.
+#               Options: a whole number. Shallow controls may need less than 30.
+#
+# flank         Which observations build the model: only those whose read matches the
+#               reference (no mismatch or indel) within this many bases either side.
+#               Options: default (k-1, every k-mer that can contain the position: the
+#               strictest), a smaller number, or off (use every observation).
+#
+# scale         What z is measured in.
+#               Options: sd   the k-mer's mean and standard deviation (Rembo, Tombo)
+#                        mad  its median and 1.4826 x median absolute deviation, which
+#                             outliers left in the model do not widen
+#
+# min_cov       Reads a position needs on a strand, in both treated and control, to get a
+#               reactivity. Applies to every error type; for modification the control has
+#               about half its reads (the other half built the model).
+#               Options: a whole number.
+# ---------------------------------------------------------------------------------------
+mapq	0
+threshold	fpr0.02
+fisher_lag	0
+mad	15
+max_obs	1000
+min_kmer_obs	30
+flank	default
+scale	sd
+min_cov	10

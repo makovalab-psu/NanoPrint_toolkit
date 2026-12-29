@@ -1,0 +1,44 @@
+# Default parameter sweep for 'sweep config' (workflow/sweeps/mod_sweep.smk).
+#
+# For a new species or chemical: run the pipeline once with the defaults, sweep, pick the set
+# you like, and rerun 'nanoprint config' with --mod-settings sweep/settings/<set>.tsv.
+#
+# The first row is the pipeline's defaults. Most rows change one setting from it, so each
+# can be read against the first; five combine two settings that may interact. MAPQ is
+# varied on the defaults only. Remora rows run only when the run has Remora set up
+# (nanoprint config --remora-backend); otherwise they are skipped with a warning.
+#
+# What each setting means: workflow/mod_settings_default.tsv. Tab-separated; 'set' must be
+# unique. Copy this file to make your own and give it to 'sweep config -t'.
+set	backend	mapq	mad	max_obs	flank	scale	min_kmer_obs	fisher_lag	threshold
+uncalled4_default	uncalled4	0	15	1000	default	sd	30	0	fpr0.02
+uncalled4_fpr0.001	uncalled4	0	15	1000	default	sd	30	0	fpr0.001
+uncalled4_fpr0.005	uncalled4	0	15	1000	default	sd	30	0	fpr0.005
+uncalled4_fpr0.01	uncalled4	0	15	1000	default	sd	30	0	fpr0.01
+uncalled4_fpr0.05	uncalled4	0	15	1000	default	sd	30	0	fpr0.05
+uncalled4_p0.02	uncalled4	0	15	1000	default	sd	30	0	p0.02
+uncalled4_cap250	uncalled4	0	15	250	default	sd	30	0	fpr0.02
+uncalled4_cap5000	uncalled4	0	15	5000	default	sd	30	0	fpr0.02
+uncalled4_min10	uncalled4	0	15	1000	default	sd	10	0	fpr0.02
+uncalled4_min100	uncalled4	0	15	1000	default	sd	100	0	fpr0.02
+uncalled4_mad3	uncalled4	0	3	1000	default	sd	30	0	fpr0.02
+uncalled4_mad5	uncalled4	0	5	1000	default	sd	30	0	fpr0.02
+uncalled4_mad1000	uncalled4	0	1000	1000	default	sd	30	0	fpr0.02
+uncalled4_fisher1	uncalled4	0	15	1000	default	sd	30	1	fpr0.02
+uncalled4_fisher2	uncalled4	0	15	1000	default	sd	30	2	fpr0.02
+uncalled4_flank0	uncalled4	0	15	1000	0	sd	30	0	fpr0.02
+uncalled4_flank4	uncalled4	0	15	1000	4	sd	30	0	fpr0.02
+uncalled4_flank_off	uncalled4	0	15	1000	off	sd	30	0	fpr0.02
+uncalled4_scale_mad	uncalled4	0	15	1000	default	mad	30	0	fpr0.02
+uncalled4_mapq10	uncalled4	10	15	1000	default	sd	30	0	fpr0.02
+uncalled4_mapq20	uncalled4	20	15	1000	default	sd	30	0	fpr0.02
+uncalled4_scale_mad_mad5	uncalled4	0	5	1000	default	mad	30	0	fpr0.02
+uncalled4_scale_mad_fisher1	uncalled4	0	15	1000	default	mad	30	1	fpr0.02
+uncalled4_fisher1_fpr0.005	uncalled4	0	15	1000	default	sd	30	1	fpr0.005
+uncalled4_flank_off_mad5	uncalled4	0	5	1000	off	sd	30	0	fpr0.02
+uncalled4_cap250_min10	uncalled4	0	15	250	default	sd	10	0	fpr0.02
+remora_default	remora	0	15	1000	default	sd	30	0	fpr0.02
+remora_fpr0.005	remora	0	15	1000	default	sd	30	0	fpr0.005
+remora_fisher1	remora	0	15	1000	default	sd	30	1	fpr0.02
+remora_scale_mad	remora	0	15	1000	default	mad	30	0	fpr0.02
+remora_mapq20	remora	20	15	1000	default	sd	30	0	fpr0.02

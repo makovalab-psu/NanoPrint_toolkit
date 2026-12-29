@@ -7,7 +7,7 @@ TOOLKIT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SCRIPTS="$TOOLKIT_ROOT/workflow/scripts"
 
 # ---------------------------------------------------------------------------
-# Default Dorado model
+# Dorado model notes. There is no default (see below); these explain the -m choices.
 #
 # An exact model with CpG 5mC/5hmC calling built in, written as the full combined
 # name that `dorado download --list` prints under "modification models".
@@ -40,11 +40,9 @@ SCRIPTS="$TOOLKIT_ROOT/workflow/scripts"
 # any GPU work), fall back to -m sup,5mCG_5hmCG, which is confirmed working.
 #
 # Use -m sup for the old modification-free behaviour.
-#
-# KEEP IN SYNC with DORADO_MODEL in workflow/scripts/CONFIG.sh, which is the
-# same default for the Snakemake (pod5-input) path.
 # ---------------------------------------------------------------------------
-DEFAULT_DORADO_MODEL="dna_r10.4.1_e8.2_400bps_sup@v5.2.0_5mCG_5hmCG@v2"
+# There is deliberately no default model any more (js4041): js4038 was basecalled with
+# the mammalian CpG default when it needed bacterial 4mC/5mC/6mA calls. -m is required.
 
 # ---------------------------------------------------------------------------
 # usage helpers
@@ -61,6 +59,9 @@ Subcommands:
                   remaining NanoPrint pipeline steps.
     demux         Split a barcoded BAM (from preprocess -k <kit>) into per-sample
                   BAMs using a barcode -> sample sheet.
+    config        Set up an output folder for a run of the pipeline on those BAMs.
+    dry-run       List the jobs a run would do.
+    run           Run the pipeline, or write a SLURM script for Roar Collab (--slurm).
 
 Run '$(basename "$0") <subcommand> -h' for subcommand-specific help.
 
@@ -72,7 +73,7 @@ EOF
 
 usage_preprocess() {
     cat << EOF
-Usage: $(basename "$0") preprocess -i <pod5_path> -g <genome.fa> -o <output.bam> -p <threads> [-m <model>] [-k <kit>] [-q <min_mapq>] [-T <tmp_dir>] [--keep-basecalled] [--keep-aligned] [--keep-filtered]
+Usage: $(basename "$0") preprocess -i <pod5_path> -g <genome.fa> -o <output.bam> -p <threads> -m <model> [-k <kit>] [-q <min_mapq>] [-T <tmp_dir>] [--keep-basecalled] [--keep-aligned] [--keep-filtered]
 
 Run all GPU-intensive preprocessing steps to produce an Uncalled4 BAM:
 
@@ -83,35 +84,27 @@ Run all GPU-intensive preprocessing steps to produce an Uncalled4 BAM:
                                merged and sorted → final Uncalled4 BAM (DTW signal alignment)
 
 The output BAM (and its .bai index) can be transferred to ROAR and used as
-input to the NanoPrint Snakemake pipeline in place of Phase 0 steps.
+input to the NanoPrint pipeline (a ^u line in CONFIG).
 
 Required arguments:
     -i    Pod5 file or directory (directories are searched recursively)
     -g    Reference genome FASTA
     -o    Output Uncalled4 BAM
     -p    Threads / parallel processes to use
+    -m    Dorado basecalling model, with the modification models wanted. There is no
+          default: the right choice depends on the organism, and basecalling is too
+          slow to repeat. Tested choices:
+            Bacteria:  'sup@v5.2.0,4mC_5mC,6mA'   all-context 4mC/5mC and 6mA (js4022)
+            Mammals:   dna_r10.4.1_e8.2_400bps_sup@v5.2.0_5mCG_5hmCG@v2
+                                                CpG 5mC/5hmC, chemistry pinned
+                       sup,5mCG_5hmCG           the same, chemistry from the pod5s
+            None:      sup                      no modification calls
+          A modification after a COMMA only works with the 'sup' or 'sup@vX' shorthand:
+          'dna_..._sup@v5.2.0,5mCG_5hmCG' is rejected (dorado 1.3.3). A full name joins
+          the modification with an underscore, as 'dorado download --list' prints it.
+          A wrong string fails in under a second, before any GPU work.
 
 Optional arguments:
-    -m    Dorado basecalling model
-          Default: dna_r10.4.1_e8.2_400bps_sup@v5.2.0_5mCG_5hmCG@v2
-            An exact model with CpG 5mC/5hmC calling built in, so output BAMs
-            carry MM/ML modification tags and runs stay comparable to each other.
-            Because it names a specific model rather than the 'sup' shorthand,
-            pod5s from a different chemistry are NOT auto-matched and will be
-            mis-called or rejected — override if your data is not
-            R10.4.1 / E8.2 / 400 bps.
-          Alternatives:
-            sup,5mCG_5hmCG   auto-select chemistry, keep modification calling
-            sup              auto-select chemistry, no modification calling
-            hac, fast        faster/less accurate, no modification calling
-          Note the underscore in the default. A modification after a COMMA only
-          resolves against the shorthand: 'sup,5mCG_5hmCG' works, but
-          'dna_..._sup@v5.2.0,5mCG_5hmCG' and '...,5mCG_5hmCG@v2' are both
-          rejected with "is not a recognised model name" (dorado 1.3.3).
-          Valid full names are what 'dorado download --list' prints.
-          If the default is ever rejected, use -m sup,5mCG_5hmCG.
-          Bacteria (js4022): -m 'sup@v5.2.0,4mC_5mC,6mA' (all-context 4mC/5mC + 6mA;
-          tested on dorado 1.3.2).
     -k    Barcoding kit, e.g. SQK-RBK114-24. Dorado classifies barcodes during
           basecalling (--kit-name <kit> --no-trim): all barcodes stay in the one
           output BAM, each read tagged BC:Z:<kit>_barcodeNN (unclassified reads have
@@ -119,10 +112,8 @@ Optional arguments:
           stay consistent for Uncalled4. Split afterwards with 'nanoprint demux'.
     -q    Minimum mapping quality kept in step 3 (default: 0 = every mapped primary
           alignment). Unmapped, secondary and supplementary records are always
-          removed. The default matches the workflow's ^filter-mapq: on model
-          oligos MAPQ >= 20 removed most permanganate-modified reads. For
-          WHOLE-GENOME data pass -q 10 or -q 20 - there MAPQ 0 means the read
-          fits two or more places equally well (repeats).
+          removed. Leave it at 0 and set the cutoff with ^filter-mapq in CONFIG
+          instead: reads removed here cannot be recovered without realigning.
           Not applied when an existing <output_stem>_filtered.bam is reused.
     -T    Directory for intermediate files (default: <output_dir>/tmp_nanoprint_<PID>)
           Deleted on exit regardless of success or failure. Intermediates NOT
@@ -241,7 +232,7 @@ restore_rg_header() {
 }
 
 cmd_preprocess() {
-    local INPUT="" GENOME="" OUTPUT="" THREADS="" MODEL="$DEFAULT_DORADO_MODEL" TMP_DIR="" KIT="" MIN_MAPQ=0
+    local INPUT="" GENOME="" OUTPUT="" THREADS="" MODEL="" TMP_DIR="" KIT="" MIN_MAPQ=0
     local KEEP_BASECALLED=false KEEP_ALIGNED=false KEEP_FILTERED=false
 
     # Manual loop (not getopts) — needed for --keep-* long options.
@@ -274,6 +265,7 @@ cmd_preprocess() {
     [[ -z "$GENOME"  ]] && { echo "Error: -g (genome FASTA) is required" >&2; missing=1; }
     [[ -z "$OUTPUT"  ]] && { echo "Error: -o (output BAM) is required"   >&2; missing=1; }
     [[ -z "$THREADS" ]] && { echo "Error: -p (threads) is required"      >&2; missing=1; }
+    [[ -z "$MODEL"   ]] && { echo "Error: -m (basecalling model) is required; see the list under -m" >&2; missing=1; }
     [[ $missing -eq 1 ]] && usage_preprocess
 
     [[ "$MIN_MAPQ" =~ ^[0-9]+$ ]] || { echo "Error: -q must be a non-negative integer, got '$MIN_MAPQ'" >&2; exit 1; }
@@ -860,6 +852,8 @@ shift
 case "$SUBCOMMAND" in
     preprocess)  cmd_preprocess "$@" ;;
     demux)       cmd_demux "$@" ;;
+    config|dry-run|run)
+                 exec python3 "$SCRIPTS/nanoprint_cli.py" "$SUBCOMMAND" "$@" ;;
     -h|--help)   usage_main ;;
     *)
         echo "Error: Unknown subcommand '$SUBCOMMAND'" >&2
